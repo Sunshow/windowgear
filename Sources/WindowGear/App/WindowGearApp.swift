@@ -1,0 +1,222 @@
+import AppKit
+import SwiftUI
+
+@main
+enum WindowGearMain {
+    static func main() {
+        let app = NSApplication.shared
+        let delegate = WindowGearAppDelegate()
+        app.delegate = delegate
+        app.setActivationPolicy(.regular)
+        app.run()
+    }
+}
+
+@MainActor
+final class WindowGearAppDelegate: NSObject, NSApplicationDelegate {
+    private var store: WorkspaceStore!
+    private var windowController: ContainerWindowController!
+    private var hotKeyManager: GlobalHotKeyManager?
+    private var statusItem: NSStatusItem?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        if let iconURL = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
+           let appIcon = NSImage(contentsOf: iconURL) {
+            NSApp.applicationIconImage = appIcon
+        }
+
+        store = WorkspaceStore()
+        windowController = ContainerWindowController(store: store)
+
+        setupMainMenu()
+        setupStatusBarItem()
+        setupGlobalHotKeys()
+
+        windowController.showWindow(nil)
+        windowController.bringContainerToFront(activateApp: true)
+        store.performStartupChecks()
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        windowController.ensureContainerVisible()
+        if let active = store.activeWindow, !store.isWindowPickerPresented {
+            store.selectWindow(active.id)
+        } else {
+            windowController.bringContainerToFront(activateApp: true)
+        }
+        return true
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        store?.releaseAllWindows(synchronously: true)
+    }
+
+    // MARK: - Global Hotkeys
+
+    private func setupGlobalHotKeys() {
+        hotKeyManager = GlobalHotKeyManager { [weak self] action in
+            guard let self else { return }
+            switch action {
+            case .captureFocusedWindow:
+                self.store.captureFocusedExternalWindow()
+            case .releaseActiveWindow:
+                self.store.releaseActiveWindow()
+            case .previousTab:
+                self.store.selectAdjacentTab(delta: -1)
+            case .nextTab:
+                self.store.selectAdjacentTab(delta: 1)
+            }
+        }
+    }
+
+    // MARK: - Menu Bar Status Item
+
+    private func setupStatusBarItem() {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        if let button = item.button {
+            button.image = NSImage(systemSymbolName: "macwindow.on.rectangle", accessibilityDescription: "WindowGear")
+            button.toolTip = "WindowGear 窗口聚合容器"
+        }
+
+        let menu = NSMenu()
+        menu.addItem(withTitle: "显示 WindowGear 容器", action: #selector(menuShowContainer), keyEquivalent: "")
+        menu.addItem(withTitle: "添加窗口...", action: #selector(menuOpenWindowPicker), keyEquivalent: "")
+        menu.addItem(withTitle: "自动收入规则设置...", action: #selector(menuOpenAutoCaptureRules), keyEquivalent: "")
+        menu.addItem(NSMenuItem.separator())
+
+        let captureItem = NSMenuItem(
+            title: "收入当前外部焦点窗口",
+            action: #selector(menuCaptureFocused),
+            keyEquivalent: "g"
+        )
+        captureItem.keyEquivalentModifierMask = [.control, .option, .command]
+        menu.addItem(captureItem)
+
+        let releaseItem = NSMenuItem(
+            title: "移出当前容器激活窗口",
+            action: #selector(menuReleaseActive),
+            keyEquivalent: "r"
+        )
+        releaseItem.keyEquivalentModifierMask = [.control, .option, .command]
+        menu.addItem(releaseItem)
+
+        menu.addItem(NSMenuItem.separator())
+        menu.addItem(withTitle: "释放容器内全部窗口", action: #selector(menuReleaseAll), keyEquivalent: "")
+        menu.addItem(withTitle: "紧急恢复所有屏幕外窗口", action: #selector(menuEmergencyRescue), keyEquivalent: "")
+        menu.addItem(NSMenuItem.separator())
+        menu.addItem(withTitle: "释放全部并退出 WindowGear", action: #selector(menuQuit), keyEquivalent: "q")
+
+        for menuItem in menu.items {
+            menuItem.target = self
+        }
+        item.menu = menu
+        statusItem = item
+    }
+
+    private func setupMainMenu() {
+        let mainMenu = NSMenu()
+
+        let appMenuItem = NSMenuItem()
+        mainMenu.addItem(appMenuItem)
+        let appMenu = NSMenu()
+        appMenu.addItem(withTitle: "关于 WindowGear", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        appMenu.addItem(NSMenuItem.separator())
+        let releaseAndQuit = NSMenuItem(title: "释放全部窗口并退出", action: #selector(menuQuit), keyEquivalent: "q")
+        releaseAndQuit.target = self
+        appMenu.addItem(releaseAndQuit)
+        appMenuItem.submenu = appMenu
+
+        let editMenuItem = NSMenuItem()
+        mainMenu.addItem(editMenuItem)
+        let editMenu = NSMenu(title: "编辑")
+        editMenu.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "复制", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenuItem.submenu = editMenu
+
+        let winMenuItem = NSMenuItem()
+        mainMenu.addItem(winMenuItem)
+        let winMenu = NSMenu(title: "容器")
+        let addWin = NSMenuItem(title: "添加窗口...", action: #selector(menuOpenWindowPicker), keyEquivalent: "n")
+        addWin.target = self
+        winMenu.addItem(addWin)
+
+        let autoRules = NSMenuItem(title: "自动收入规则设置...", action: #selector(menuOpenAutoCaptureRules), keyEquivalent: ",")
+        autoRules.target = self
+        winMenu.addItem(autoRules)
+
+        let prevTab = NSMenuItem(title: "上一个窗口标签", action: #selector(menuPrevTab), keyEquivalent: "[")
+        prevTab.keyEquivalentModifierMask = [.control, .option, .command]
+        prevTab.target = self
+        winMenu.addItem(prevTab)
+
+        let nextTab = NSMenuItem(title: "下一个窗口标签", action: #selector(menuNextTab), keyEquivalent: "]")
+        nextTab.keyEquivalentModifierMask = [.control, .option, .command]
+        nextTab.target = self
+        winMenu.addItem(nextTab)
+
+        winMenu.addItem(NSMenuItem.separator())
+        let releaseAll = NSMenuItem(title: "释放全部窗口", action: #selector(menuReleaseAll), keyEquivalent: "")
+        releaseAll.target = self
+        winMenu.addItem(releaseAll)
+
+        let rescueAll = NSMenuItem(title: "紧急恢复屏幕外窗口", action: #selector(menuEmergencyRescue), keyEquivalent: "")
+        rescueAll.target = self
+        winMenu.addItem(rescueAll)
+
+        winMenuItem.submenu = winMenu
+
+        NSApp.mainMenu = mainMenu
+    }
+
+    // MARK: - Menu Actions
+
+    @objc private func menuShowContainer() {
+        windowController.ensureContainerVisible()
+        if let active = store.activeWindow, !store.isWindowPickerPresented {
+            store.selectWindow(active.id)
+        } else {
+            windowController.bringContainerToFront(activateApp: true)
+        }
+    }
+
+    @objc private func menuOpenWindowPicker() {
+        windowController.ensureContainerVisible()
+        store.openWindowPicker()
+    }
+
+    @objc private func menuOpenAutoCaptureRules() {
+        windowController.ensureContainerVisible()
+        store.openAutoCaptureRulesManager()
+    }
+
+    @objc private func menuCaptureFocused() {
+        store.captureFocusedExternalWindow()
+    }
+
+    @objc private func menuReleaseActive() {
+        store.releaseActiveWindow()
+    }
+
+    @objc private func menuPrevTab() {
+        store.selectAdjacentTab(delta: -1)
+    }
+
+    @objc private func menuNextTab() {
+        store.selectAdjacentTab(delta: 1)
+    }
+
+    @objc private func menuReleaseAll() {
+        store.releaseAllWindows(synchronously: false)
+    }
+
+    @objc private func menuEmergencyRescue() {
+        store.emergencyRescueAllOffScreenWindows()
+    }
+
+    @objc private func menuQuit() {
+        store.releaseAllWindows(synchronously: true)
+        NSApp.terminate(nil)
+    }
+}

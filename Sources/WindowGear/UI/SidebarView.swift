@@ -1,0 +1,386 @@
+import AppKit
+import SwiftUI
+
+struct SidebarView: View {
+    @ObservedObject var store: WorkspaceStore
+    @State private var isHoveringTrafficLights = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            topHeaderArea
+
+            Divider()
+                .overlay(Color.white.opacity(0.08))
+
+            if store.appGroups.isEmpty {
+                emptyGroupsPlaceholder
+                    .background(WindowDragHandleView(store: store))
+            } else {
+                ScrollView(.vertical, showsIndicators: false) {
+                    LazyVStack(spacing: 6) {
+                        ForEach(store.appGroups) { group in
+                            appGroupRow(group)
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 10)
+                }
+            }
+
+            Spacer(minLength: 0)
+                .frame(maxWidth: .infinity)
+                .background(WindowDragHandleView(store: store))
+
+            Divider()
+                .overlay(Color.white.opacity(0.08))
+
+            bottomActionsArea
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(nsColor: NSColor(calibratedRed: 0.11, green: 0.12, blue: 0.14, alpha: 0.99)))
+        .overlay(alignment: .trailing) {
+            Rectangle()
+                .fill(Color.white.opacity(0.11))
+                .frame(width: 1)
+        }
+        .environment(\.colorScheme, .dark)
+    }
+
+    // MARK: - Header & Custom macOS Traffic Lights
+
+    private var topHeaderArea: some View {
+        VStack(spacing: 0) {
+            ZStack {
+                WindowDragHandleView(store: store)
+
+                HStack(spacing: 8) {
+                    trafficLightButtons
+                        .padding(.leading, 12)
+
+                    if !store.isSidebarCollapsed {
+                        Text("WindowGear")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.88))
+                            .lineLimit(1)
+                            .allowsHitTesting(false)
+
+                        Spacer(minLength: 2)
+
+                        Button {
+                            store.isSidebarCollapsed.toggle()
+                        } label: {
+                            Image(systemName: "sidebar.left")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(.white.opacity(0.75))
+                                .frame(width: 26, height: 26)
+                                .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
+                        }
+                        .buttonStyle(.plain)
+                        .help("收起侧边栏")
+                        .padding(.trailing, 8)
+                    } else {
+                        Spacer(minLength: 0)
+                    }
+                }
+            }
+            .frame(height: 46)
+
+            if store.isSidebarCollapsed {
+                Button {
+                    store.isSidebarCollapsed.toggle()
+                } label: {
+                    Image(systemName: "sidebar.left")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.78))
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 28)
+                        .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
+                }
+                .buttonStyle(.plain)
+                .help("展开侧边栏")
+                .padding(.horizontal, 10)
+                .padding(.bottom, 8)
+            }
+        }
+    }
+
+    private var trafficLightButtons: some View {
+        HStack(spacing: 8) {
+            trafficCircle(
+                color: Color(red: 1.0, green: 0.37, blue: 0.34),
+                symbol: "xmark",
+                helpText: "关闭容器（恢复全部窗口）"
+            ) {
+                store.triggerCloseButton()
+            }
+
+            trafficCircle(
+                color: Color(red: 0.99, green: 0.74, blue: 0.18),
+                symbol: "minus",
+                helpText: "隐藏/最小化容器（点程序坞图标恢复）"
+            ) {
+                store.triggerMinimizeButton()
+            }
+
+            trafficCircle(
+                color: Color(red: 0.16, green: 0.78, blue: 0.25),
+                symbol: "arrow.up.left.and.arrow.down.right",
+                helpText: "最大化 / 还原容器"
+            ) {
+                store.triggerZoomButton()
+            }
+        }
+        .onHover { hovering in
+            isHoveringTrafficLights = hovering
+        }
+    }
+
+    private func trafficCircle(
+        color: Color,
+        symbol: String,
+        helpText: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            ZStack {
+                Circle()
+                    .fill(color)
+                    .frame(width: 12.5, height: 12.5)
+                if isHoveringTrafficLights {
+                    Image(systemName: symbol)
+                        .font(.system(size: 7.5, weight: .bold))
+                        .foregroundStyle(Color.black.opacity(0.72))
+                }
+            }
+            .frame(width: 15, height: 15)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(helpText)
+    }
+
+    // MARK: - App Groups
+
+    private var emptyGroupsPlaceholder: some View {
+        VStack(spacing: 8) {
+            Spacer()
+            Image(systemName: "square.stack.3d.up.slash")
+                .font(.system(size: 20))
+                .foregroundStyle(.white.opacity(0.32))
+            if !store.isSidebarCollapsed {
+                Text("暂无纳管应用")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.white.opacity(0.42))
+            }
+            Spacer()
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 8)
+    }
+
+    private func appGroupRow(_ group: AppGroup) -> some View {
+        let isSelected = (store.selectedAppGroupID == group.id) && !store.isWindowPickerPresented
+        let isAutoEnabled = store.autoCaptureStore.isAutoCaptureEnabled(
+            bundleIdentifier: group.bundleIdentifier,
+            appName: group.appName
+        )
+
+        return Group {
+            if store.isSidebarCollapsed {
+                ZStack(alignment: .topTrailing) {
+                    Image(nsImage: group.icon)
+                        .resizable()
+                        .interpolation(.high)
+                        .frame(width: 30, height: 30)
+                        .padding(8)
+
+                    Text("\(group.windows.count)")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(isSelected ? Color.accentColor : Color.white.opacity(0.25), in: Capsule())
+                        .offset(x: 2, y: 2)
+                }
+                .overlay(alignment: .bottomTrailing) {
+                    if isAutoEnabled {
+                        Image(systemName: "bolt.circle.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(Color.green)
+                            .offset(x: -3, y: -3)
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .background(
+                    RoundedRectangle(cornerRadius: 9)
+                        .fill(isSelected ? Color.accentColor.opacity(0.26) : Color.white.opacity(0.04))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 9)
+                        .strokeBorder(isSelected ? Color.accentColor.opacity(0.75) : Color.clear, lineWidth: 1.2)
+                )
+            } else {
+                HStack(spacing: 9) {
+                    Image(nsImage: group.icon)
+                        .resizable()
+                        .interpolation(.high)
+                        .frame(width: 24, height: 24)
+
+                    Text(group.appName)
+                        .font(.system(size: 12.5, weight: isSelected ? .semibold : .regular))
+                        .foregroundStyle(isSelected ? .white : .white.opacity(0.82))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    if isAutoEnabled {
+                        Image(systemName: "bolt.fill")
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(Color.green.opacity(0.9))
+                            .help("已开启启动自动收入")
+                    }
+
+                    Spacer(minLength: 4)
+
+                    Text("\(group.windows.count)")
+                        .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                        .foregroundStyle(isSelected ? .white : .white.opacity(0.70))
+                        .padding(.horizontal, 6.5)
+                        .padding(.vertical, 2)
+                        .background(
+                            Capsule()
+                                .fill(isSelected ? Color.accentColor : Color.white.opacity(0.13))
+                        )
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(
+                    RoundedRectangle(cornerRadius: 8)
+                        .fill(isSelected ? Color.accentColor.opacity(0.26) : Color.white.opacity(0.03))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8)
+                        .strokeBorder(isSelected ? Color.accentColor.opacity(0.7) : Color.clear, lineWidth: 1)
+                )
+            }
+        }
+        .overlay(
+            FirstMouseClickSurface(
+                onClick: {
+                    store.selectAppGroup(group.id)
+                },
+                contextActions: [
+                    .init(isAutoEnabled ? "✓ 启动自动收入（点击关闭）" : "开启启动自动收入此应用") {
+                        store.toggleAutoCapture(for: group)
+                    },
+                    .init("收入该应用其余窗口") {
+                        store.captureRemainingWindowsOfGroup(group.id)
+                    },
+                    .init("释放该应用全部窗口", isDestructive: true) {
+                        store.releaseAllWindowsOfGroup(group.id)
+                    }
+                ]
+            )
+        )
+        .help("\(group.appName)（\(group.windows.count) 个窗口）")
+    }
+
+    // MARK: - Bottom Actions
+
+    private var bottomActionsArea: some View {
+        VStack(spacing: 7) {
+            HStack(spacing: 6) {
+                HStack(spacing: 6) {
+                    Image(systemName: store.isWindowPickerPresented && store.overlayTab == .windowPicker ? "xmark.circle.fill" : "plus.circle.fill")
+                        .font(.system(size: 13, weight: .semibold))
+                    if !store.isSidebarCollapsed {
+                        Text(store.isWindowPickerPresented && store.overlayTab == .windowPicker ? "返回当前窗口" : "添加窗口")
+                            .font(.system(size: 12, weight: .semibold))
+                    }
+                }
+                .foregroundStyle(.white)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 7.5)
+                .background(
+                    RoundedRectangle(cornerRadius: 8)
+                        .fill(store.isWindowPickerPresented && store.overlayTab == .windowPicker ? Color.white.opacity(0.16) : Color.accentColor)
+                )
+                .overlay(
+                    FirstMouseClickSurface {
+                        if store.isWindowPickerPresented && store.overlayTab == .windowPicker {
+                            store.closeWindowPicker()
+                        } else {
+                            store.openWindowPicker()
+                        }
+                    }
+                )
+                .help("挑选要放入容器的窗口（快捷键 ⌃⌥⌘G 直接收入当前焦点窗口）")
+
+                if !store.isSidebarCollapsed {
+                    Image(systemName: "bolt.badge.automatic")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(store.isWindowPickerPresented && store.overlayTab == .autoCaptureRules ? Color.accentColor : .white.opacity(0.82))
+                        .frame(width: 32, height: 31)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8)
+                                .fill(store.isWindowPickerPresented && store.overlayTab == .autoCaptureRules ? Color.accentColor.opacity(0.22) : Color.white.opacity(0.08))
+                        )
+                        .overlay(
+                            FirstMouseClickSurface {
+                                if store.isWindowPickerPresented && store.overlayTab == .autoCaptureRules {
+                                    store.closeWindowPicker()
+                                } else {
+                                    store.openAutoCaptureRulesManager()
+                                }
+                            }
+                        )
+                        .help("管理启动自动收入规则与不再提醒设置")
+                }
+            }
+
+            if !store.appGroups.isEmpty {
+                Button {
+                    store.releaseAllWindows(synchronously: false)
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "arrow.up.left.and.arrow.down.right")
+                            .font(.system(size: 11))
+                        if !store.isSidebarCollapsed {
+                            Text("释放全部 (\(store.allManagedWindows.count))")
+                                .font(.system(size: 11.5, weight: .medium))
+                        }
+                    }
+                    .foregroundStyle(.white.opacity(0.78))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 6)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7)
+                            .fill(Color.white.opacity(0.08))
+                    )
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("将所有纳管窗口恢复到原有位置")
+            }
+
+            if !store.isSidebarCollapsed {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(store.isAccessibilityTrusted ? Color.green : Color.orange)
+                        .frame(width: 6.5, height: 6.5)
+                    Text(store.isAccessibilityTrusted ? "辅助功能已就绪 · ⌃⌥⌘G" : "点击授权辅助功能")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.white.opacity(0.50))
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
+                }
+                .padding(.top, 2)
+                .onTapGesture {
+                    if !store.isAccessibilityTrusted {
+                        store.requestAccessibilityPermission()
+                    }
+                }
+            }
+        }
+        .padding(10)
+    }
+}

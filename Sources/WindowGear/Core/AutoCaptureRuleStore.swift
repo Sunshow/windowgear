@@ -1,0 +1,172 @@
+import AppKit
+import Combine
+import Foundation
+
+struct AppAutoCaptureRule: Codable, Identifiable, Equatable, Sendable {
+    /// Stable per-app key: bundleIdentifier when available (e.g. "com.google.Chrome"), else normalized "name:<appName>".
+    let id: String
+    var bundleIdentifier: String?
+    var appName: String
+    var autoCaptureOnLaunch: Bool
+    var dontAskAgain: Bool
+    var updatedAt: Date
+}
+
+struct AutoCaptureConfigFile: Codable, Sendable {
+    var alsoAutoCaptureNewWindowsWhileRunning: Bool = false
+    var rules: [AppAutoCaptureRule] = []
+}
+
+struct PendingAutoCapturePrompt: Equatable {
+    let ruleKey: String
+    let bundleIdentifier: String?
+    let appGroupID: String
+    let appName: String
+    let icon: NSImage
+
+    static func == (lhs: PendingAutoCapturePrompt, rhs: PendingAutoCapturePrompt) -> Bool {
+        lhs.ruleKey == rhs.ruleKey
+    }
+}
+
+@MainActor
+final class AutoCaptureRuleStore: ObservableObject {
+    @Published private(set) var rules: [AppAutoCaptureRule] = []
+    @Published var alsoAutoCaptureNewWindowsWhileRunning: Bool = false {
+        didSet {
+            guard oldValue != alsoAutoCaptureNewWindowsWhileRunning else { return }
+            persist()
+        }
+    }
+
+    private static var configFileURL: URL {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
+        let dir = appSupport.appendingPathComponent("WindowGear", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("auto_capture_rules.json")
+    }
+
+    init() {
+        load()
+    }
+
+    static func makeRuleKey(bundleIdentifier: String?, appName: String) -> String {
+        if let bundleID = bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !bundleID.isEmpty {
+            return bundleID
+        }
+        return "app:\(appName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())"
+    }
+
+    func rule(forBundleIdentifier bundleIdentifier: String?, appName: String) -> AppAutoCaptureRule? {
+        let key = Self.makeRuleKey(bundleIdentifier: bundleIdentifier, appName: appName)
+        return rules.first { $0.id == key }
+    }
+
+    func isAutoCaptureEnabled(bundleIdentifier: String?, appName: String) -> Bool {
+        rule(forBundleIdentifier: bundleIdentifier, appName: appName)?.autoCaptureOnLaunch == true
+    }
+
+    func shouldPromptOnManualCapture(bundleIdentifier: String?, appName: String) -> Bool {
+        guard let existing = rule(forBundleIdentifier: bundleIdentifier, appName: appName) else {
+            return true
+        }
+        return !existing.autoCaptureOnLaunch && !existing.dontAskAgain
+    }
+
+    var hasAnyEnabledAutoCaptureRules: Bool {
+        rules.contains { $0.autoCaptureOnLaunch }
+    }
+
+    func setAutoCapture(
+        enabled: Bool,
+        dontAskAgain: Bool? = nil,
+        bundleIdentifier: String?,
+        appName: String
+    ) {
+        let key = Self.makeRuleKey(bundleIdentifier: bundleIdentifier, appName: appName)
+        if let idx = rules.firstIndex(where: { $0.id == key }) {
+            rules[idx].autoCaptureOnLaunch = enabled
+            if let dontAsk = dontAskAgain {
+                rules[idx].dontAskAgain = dontAsk
+            }
+            if !appName.isEmpty {
+                rules[idx].appName = appName
+            }
+            if let bundleIdentifier, !bundleIdentifier.isEmpty {
+                rules[idx].bundleIdentifier = bundleIdentifier
+            }
+            rules[idx].updatedAt = Date()
+        } else {
+            let newRule = AppAutoCaptureRule(
+                id: key,
+                bundleIdentifier: bundleIdentifier,
+                appName: appName,
+                autoCaptureOnLaunch: enabled,
+                dontAskAgain: dontAskAgain ?? false,
+                updatedAt: Date()
+            )
+            rules.append(newRule)
+        }
+        sortRules()
+        persist()
+    }
+
+    func setDontAskAgain(
+        _ dontAsk: Bool,
+        bundleIdentifier: String?,
+        appName: String
+    ) {
+        let key = Self.makeRuleKey(bundleIdentifier: bundleIdentifier, appName: appName)
+        if let idx = rules.firstIndex(where: { $0.id == key }) {
+            rules[idx].dontAskAgain = dontAsk
+            rules[idx].updatedAt = Date()
+        } else {
+            let newRule = AppAutoCaptureRule(
+                id: key,
+                bundleIdentifier: bundleIdentifier,
+                appName: appName,
+                autoCaptureOnLaunch: false,
+                dontAskAgain: dontAsk,
+                updatedAt: Date()
+            )
+            rules.append(newRule)
+        }
+        sortRules()
+        persist()
+    }
+
+    func removeRule(id: String) {
+        rules.removeAll { $0.id == id }
+        persist()
+    }
+
+    private func sortRules() {
+        rules.sort { lhs, rhs in
+            if lhs.autoCaptureOnLaunch != rhs.autoCaptureOnLaunch {
+                return lhs.autoCaptureOnLaunch && !rhs.autoCaptureOnLaunch
+            }
+            return lhs.appName.localizedCaseInsensitiveCompare(rhs.appName) == .orderedAscending
+        }
+    }
+
+    private func load() {
+        guard let data = try? Data(contentsOf: Self.configFileURL),
+              let decoded = try? JSONDecoder().decode(AutoCaptureConfigFile.self, from: data) else {
+            return
+        }
+        self.alsoAutoCaptureNewWindowsWhileRunning = decoded.alsoAutoCaptureNewWindowsWhileRunning
+        self.rules = decoded.rules
+        sortRules()
+    }
+
+    private func persist() {
+        let payload = AutoCaptureConfigFile(
+            alsoAutoCaptureNewWindowsWhileRunning: alsoAutoCaptureNewWindowsWhileRunning,
+            rules: rules
+        )
+        guard let data = try? JSONEncoder().encode(payload) else { return }
+        try? data.write(to: Self.configFileURL, options: .atomic)
+    }
+}

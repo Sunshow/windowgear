@@ -1,0 +1,1260 @@
+import AppKit
+import Combine
+import Foundation
+
+@MainActor
+protocol ContainerWindowControlling: AnyObject {
+    func viewportQuartzRect() -> CGRect
+    func viewportQuartzRect(forContainerAppKitFrame containerFrame: CGRect) -> CGRect
+    func wrapContainerAroundViewport(quartzRect: CGRect)
+    func setDirectContainerFrame(_ appKitFrame: CGRect)
+    func updateViewportPresentation()
+    func updateAutoCapturePromptPresentation()
+    func keepContainerFrontNonActivating()
+    func orderContainerAbove(windowID: CGWindowID)
+    func bringContainerToFront(activateApp: Bool)
+    func ensureContainerVisible()
+    func minimizeContainer()
+    func toggleZoomContainer()
+    func requestCloseContainer()
+}
+
+enum ViewportOverlayTab: String, CaseIterable {
+    case windowPicker = "可收入窗口"
+    case autoCaptureRules = "自动收入规则"
+}
+
+@MainActor
+final class WorkspaceStore: ObservableObject {
+    @Published private(set) var isAccessibilityTrusted: Bool
+    @Published private(set) var appGroups: [AppGroup] = []
+    @Published var selectedAppGroupID: String?
+    @Published var activeWindowID: CGWindowID?
+    @Published var isSidebarCollapsed: Bool = false {
+        didSet {
+            guard oldValue != isSidebarCollapsed else { return }
+            containerController?.updateViewportPresentation()
+            if let active = activeWindow, !isWindowPickerPresented {
+                activateAndOrderHostedWindow(active, previousWindow: nil, forceResize: true)
+            }
+        }
+    }
+    @Published var isWindowPickerPresented: Bool = false {
+        didSet {
+            containerController?.updateViewportPresentation()
+        }
+    }
+    @Published var overlayTab: ViewportOverlayTab = .windowPicker
+    @Published var pendingAutoCapturePrompt: PendingAutoCapturePrompt? = nil {
+        didSet {
+            containerController?.updateAutoCapturePromptPresentation()
+        }
+    }
+    @Published private(set) var discoveredSections: [DiscoveredAppSection] = []
+    @Published private(set) var isScanningWindows: Bool = false
+    @Published var statusMessage: String?
+
+    let autoCaptureStore = AutoCaptureRuleStore()
+    weak var containerController: ContainerWindowControlling?
+
+    let selfPID: pid_t = ProcessInfo.processInfo.processIdentifier
+    private var lastSelectedWindowByGroup: [String: CGWindowID] = [:]
+    /// Remembers last applied Quartz size per window ID so tab switching skips redundant 3-step resizing when size already matches.
+    private var lastAppliedSizeByWindow: [CGWindowID: CGSize] = [:]
+    /// Windows explicitly released by the user in this session (won't be re-sucked by live auto-capture).
+    private var manuallyReleasedWindowIDs: Set<CGWindowID> = []
+    private var hasPerformedStartupAutoCapture: Bool = false
+    private var autoCaptureCancellable: AnyCancellable?
+
+    private let frameSyncCoalescer = WindowFrameSyncCoalescer()
+    private let axMutationQueue = DispatchQueue(label: "com.sunshow.windowgear.ax-mutation", qos: .userInteractive)
+    private var activeWindowObserver: ActiveWindowAXObserver?
+
+    private var permissionTimer: Timer?
+    private var healthTimer: Timer?
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var globalMouseMonitor: Any?
+
+    private var isSwitchingWindow: Bool = false
+    private var isInteractiveContainerDraggingOrResizing: Bool = false
+    private var suppressAXMoveObserverUntil: CFAbsoluteTime = 0
+    private var postSwitchBurialGuardUntil: CFAbsoluteTime = 0
+    private var isContainerMinimized: Bool = false
+
+    init() {
+        self.isAccessibilityTrusted = AccessibilityBridge.isTrusted(prompt: false)
+        // Forward nested ObservableObject changes so SwiftUI views observing `store` refresh when rules mutate
+        self.autoCaptureCancellable = autoCaptureStore.objectWillChange.sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }
+        setupActiveWindowObserver()
+        setupWorkspaceObservers()
+        setupGlobalMouseMonitor()
+        startTimers()
+    }
+
+    // MARK: - Computed Properties
+
+    var allManagedWindows: [ManagedWindow] {
+        appGroups.flatMap(\.windows)
+    }
+
+    var managedWindowIDs: Set<CGWindowID> {
+        Set(allManagedWindows.map(\.id))
+    }
+
+    var selectedAppGroup: AppGroup? {
+        guard let gid = selectedAppGroupID else { return nil }
+        return appGroups.first { $0.id == gid }
+    }
+
+    var activeWindow: ManagedWindow? {
+        guard let wid = activeWindowID else { return nil }
+        for group in appGroups {
+            if let match = group.windows.first(where: { $0.id == wid }) {
+                return match
+            }
+        }
+        return nil
+    }
+
+    var shouldUseTransparentViewportCutout: Bool {
+        isAccessibilityTrusted && !isWindowPickerPresented && activeWindow != nil
+    }
+
+    // MARK: - Container Window Actions (Custom Traffic Lights)
+
+    func triggerCloseButton() {
+        containerController?.requestCloseContainer()
+    }
+
+    func triggerMinimizeButton() {
+        containerController?.minimizeContainer()
+    }
+
+    func triggerZoomButton() {
+        containerController?.toggleZoomContainer()
+    }
+
+    // MARK: - Startup & Permissions
+
+    func performStartupChecks() {
+        let trusted = AccessibilityBridge.isTrusted(prompt: true)
+        isAccessibilityTrusted = trusted
+        if trusted {
+            let rescued = RecoveryStore.rescueStrandedWindows(selfPID: selfPID, rescueAllOffScreen: false)
+            if rescued > 0 {
+                showStatus("已自动恢复上次未正常退出的 \(rescued) 个窗口位置")
+            }
+            performStartupAutoCaptureIfNeeded()
+        }
+    }
+
+    func performStartupAutoCaptureIfNeeded() {
+        guard isAccessibilityTrusted, !hasPerformedStartupAutoCapture else {
+            refreshDiscoveredWindows()
+            return
+        }
+        hasPerformedStartupAutoCapture = true
+
+        guard autoCaptureStore.hasAnyEnabledAutoCaptureRules else {
+            refreshDiscoveredWindows()
+            return
+        }
+
+        let excludedPIDs: Set<pid_t> = [selfPID]
+        let excludedWIDs = managedWindowIDs
+
+        Task.detached(priority: .userInitiated) {
+            let sections = AccessibilityBridge.discoverWindows(
+                excludingPIDs: excludedPIDs,
+                excludingWindowIDs: excludedWIDs
+            )
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                var matchedWindows: [DiscoveredWindow] = []
+                var matchedAppNames: Set<String> = []
+
+                for section in sections {
+                    let bundleID = section.windows.first?.bundleIdentifier
+                    if self.autoCaptureStore.isAutoCaptureEnabled(bundleIdentifier: bundleID, appName: section.appName) {
+                        matchedWindows.append(contentsOf: section.windows)
+                        matchedAppNames.insert(section.appName)
+                    }
+                }
+
+                if !matchedWindows.isEmpty {
+                    for (idx, win) in matchedWindows.enumerated() {
+                        let isLast = (idx == matchedWindows.count - 1)
+                        self.captureWindow(win, activateImmediately: isLast, isManualUserCapture: false)
+                    }
+                    self.showStatus("启动自动收入：已聚合 \(matchedAppNames.count) 个应用的 \(matchedWindows.count) 个窗口")
+                } else {
+                    self.discoveredSections = sections
+                }
+            }
+        }
+    }
+
+    func requestAccessibilityPermission() {
+        let trusted = AccessibilityBridge.isTrusted(prompt: true)
+        isAccessibilityTrusted = trusted
+        if !trusted {
+            AccessibilityBridge.openSystemAccessibilitySettings()
+        }
+    }
+
+    // MARK: - Window Discovery & Picker
+
+    func openWindowPicker() {
+        guard isAccessibilityTrusted else {
+            requestAccessibilityPermission()
+            return
+        }
+        overlayTab = .windowPicker
+        isWindowPickerPresented = true
+        containerController?.bringContainerToFront(activateApp: true)
+        refreshDiscoveredWindows()
+    }
+
+    func openAutoCaptureRulesManager() {
+        guard isAccessibilityTrusted else {
+            requestAccessibilityPermission()
+            return
+        }
+        overlayTab = .autoCaptureRules
+        isWindowPickerPresented = true
+        containerController?.bringContainerToFront(activateApp: true)
+        refreshDiscoveredWindows()
+    }
+
+    func closeWindowPicker() {
+        guard isWindowPickerPresented else { return }
+        isWindowPickerPresented = false
+        if let active = activeWindow {
+            activateAndOrderHostedWindow(active, previousWindow: nil, forceResize: false)
+        }
+    }
+
+    func toggleWindowPicker() {
+        if isWindowPickerPresented {
+            closeWindowPicker()
+        } else {
+            openWindowPicker()
+        }
+    }
+
+    func refreshDiscoveredWindows() {
+        guard isAccessibilityTrusted else { return }
+        isScanningWindows = true
+        let excludedPIDs: Set<pid_t> = [selfPID]
+        let excludedWIDs = managedWindowIDs
+
+        Task.detached(priority: .userInitiated) {
+            let sections = AccessibilityBridge.discoverWindows(
+                excludingPIDs: excludedPIDs,
+                excludingWindowIDs: excludedWIDs
+            )
+            await MainActor.run { [weak self] in
+                self?.discoveredSections = sections
+                self?.isScanningWindows = false
+            }
+        }
+    }
+
+    // MARK: - Capture Windows
+
+    func captureWindow(
+        _ discovered: DiscoveredWindow,
+        activateImmediately: Bool = true,
+        isManualUserCapture: Bool = true
+    ) {
+        guard isAccessibilityTrusted else {
+            requestAccessibilityPermission()
+            return
+        }
+        manuallyReleasedWindowIDs.remove(discovered.id)
+
+        guard !managedWindowIDs.contains(discovered.id) else {
+            if activateImmediately {
+                selectWindow(discovered.id)
+            }
+            return
+        }
+
+        containerController?.ensureContainerVisible()
+
+        let safeOriginalFrame = ScreenCoordinateConverter.clampToVisibleScreen(discovered.frame)
+        let managed = ManagedWindow(
+            id: discovered.id,
+            pid: discovered.pid,
+            appGroupID: discovered.appGroupID,
+            bundleIdentifier: discovered.bundleIdentifier,
+            appName: discovered.appName,
+            title: discovered.title,
+            originalFrame: safeOriginalFrame,
+            axElement: discovered.axElement,
+            capturedAt: Date()
+        )
+
+        insertManagedWindow(managed)
+        RecoveryStore.saveSnapshot(allManagedWindows)
+
+        if activateImmediately {
+            isWindowPickerPresented = false
+            selectWindow(managed.id, forceResize: true, unminimizeTarget: discovered.isMinimized)
+            if isManualUserCapture {
+                showStatus("已收入：\(managed.appName) - \(managed.title)")
+            }
+        } else {
+            let parkingOrigin = ScreenCoordinateConverter.safeParkingOrigin()
+            suppressAXObserver(for: 0.25)
+            axMutationQueue.async {
+                if discovered.isMinimized {
+                    AccessibilityBridge.unminimizeIfNeeded(managed.axElement)
+                }
+                AccessibilityBridge.parkWindow(managed.axElement, at: parkingOrigin)
+            }
+        }
+
+        if isManualUserCapture {
+            maybeOfferAutoCapturePrompt(
+                bundleIdentifier: discovered.bundleIdentifier,
+                appGroupID: discovered.appGroupID,
+                appName: discovered.appName,
+                pid: discovered.pid
+            )
+        }
+
+        refreshDiscoveredWindows()
+    }
+
+    func captureAllWindows(in section: DiscoveredAppSection, isManualUserCapture: Bool = true) {
+        guard !section.windows.isEmpty else { return }
+        for (idx, win) in section.windows.enumerated() {
+            let isLast = (idx == section.windows.count - 1)
+            captureWindow(win, activateImmediately: isLast, isManualUserCapture: false)
+        }
+        if isManualUserCapture, let sample = section.windows.first {
+            showStatus("已收入 \(section.appName) 的 \(section.windows.count) 个窗口")
+            maybeOfferAutoCapturePrompt(
+                bundleIdentifier: sample.bundleIdentifier,
+                appGroupID: sample.appGroupID,
+                appName: section.appName,
+                pid: section.pid
+            )
+        }
+    }
+
+    // MARK: - Per-App Auto-Capture Prompt & Rule Actions
+
+    private func maybeOfferAutoCapturePrompt(
+        bundleIdentifier: String?,
+        appGroupID: String,
+        appName: String,
+        pid: pid_t
+    ) {
+        guard autoCaptureStore.shouldPromptOnManualCapture(bundleIdentifier: bundleIdentifier, appName: appName) else {
+            return
+        }
+        let ruleKey = AutoCaptureRuleStore.makeRuleKey(bundleIdentifier: bundleIdentifier, appName: appName)
+        if pendingAutoCapturePrompt?.ruleKey == ruleKey {
+            return
+        }
+        let icon: NSImage
+        if let app = NSRunningApplication(processIdentifier: pid) {
+            icon = AccessibilityBridge.appIcon(for: app)
+        } else {
+            icon = NSWorkspace.shared.icon(for: .applicationBundle)
+        }
+        pendingAutoCapturePrompt = PendingAutoCapturePrompt(
+            ruleKey: ruleKey,
+            bundleIdentifier: bundleIdentifier,
+            appGroupID: appGroupID,
+            appName: appName,
+            icon: icon
+        )
+    }
+
+    func confirmAutoCaptureFromPrompt() {
+        guard let prompt = pendingAutoCapturePrompt else { return }
+        autoCaptureStore.setAutoCapture(
+            enabled: true,
+            dontAskAgain: true,
+            bundleIdentifier: prompt.bundleIdentifier,
+            appName: prompt.appName
+        )
+        let groupID = prompt.appGroupID
+        let appName = prompt.appName
+        pendingAutoCapturePrompt = nil
+        showStatus("已开启「\(appName)」启动自动收入")
+
+        // Also pull in any other currently open standard windows of this app quietly
+        let excludedPIDs: Set<pid_t> = [selfPID]
+        let excludedWIDs = managedWindowIDs
+        Task.detached(priority: .userInitiated) {
+            let sections = AccessibilityBridge.discoverWindows(
+                excludingPIDs: excludedPIDs,
+                excludingWindowIDs: excludedWIDs
+            )
+            guard let remaining = sections.first(where: { $0.id == groupID }), !remaining.windows.isEmpty else {
+                return
+            }
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                for win in remaining.windows {
+                    self.captureWindow(win, activateImmediately: false, isManualUserCapture: false)
+                }
+                self.showStatus("已开启「\(appName)」自动收入，并归入其余 \(remaining.windows.count) 个窗口")
+            }
+        }
+    }
+
+    func dismissAutoCapturePrompt(dontAskAgain: Bool) {
+        guard let prompt = pendingAutoCapturePrompt else { return }
+        if dontAskAgain {
+            autoCaptureStore.setDontAskAgain(
+                true,
+                bundleIdentifier: prompt.bundleIdentifier,
+                appName: prompt.appName
+            )
+            showStatus("已对「\(prompt.appName)」设置不再提醒")
+        }
+        pendingAutoCapturePrompt = nil
+    }
+
+    func toggleAutoCapture(for group: AppGroup) {
+        let currentlyEnabled = autoCaptureStore.isAutoCaptureEnabled(
+            bundleIdentifier: group.bundleIdentifier,
+            appName: group.appName
+        )
+        let nextState = !currentlyEnabled
+        autoCaptureStore.setAutoCapture(
+            enabled: nextState,
+            dontAskAgain: nextState ? true : nil,
+            bundleIdentifier: group.bundleIdentifier,
+            appName: group.appName
+        )
+        if let prompt = pendingAutoCapturePrompt, prompt.appGroupID == group.id {
+            pendingAutoCapturePrompt = nil
+        }
+        showStatus(nextState ? "已开启「\(group.appName)」启动自动收入" : "已关闭「\(group.appName)」启动自动收入")
+    }
+
+    func captureRemainingWindowsOfGroup(_ groupID: String) {
+        let excludedPIDs: Set<pid_t> = [selfPID]
+        let excludedWIDs = managedWindowIDs
+        Task.detached(priority: .userInitiated) {
+            let sections = AccessibilityBridge.discoverWindows(
+                excludingPIDs: excludedPIDs,
+                excludingWindowIDs: excludedWIDs
+            )
+            guard let match = sections.first(where: { $0.id == groupID }) else {
+                await MainActor.run { [weak self] in
+                    self?.showStatus("该应用没有其他可收入的标准窗口")
+                }
+                return
+            }
+            await MainActor.run { [weak self] in
+                self?.captureAllWindows(in: match)
+            }
+        }
+    }
+
+    func captureFocusedExternalWindow() {
+        guard isAccessibilityTrusted else {
+            containerController?.ensureContainerVisible()
+            containerController?.bringContainerToFront(activateApp: true)
+            requestAccessibilityPermission()
+            return
+        }
+
+        let pid = selfPID
+        Task.detached(priority: .userInitiated) {
+            guard let focused = AccessibilityBridge.focusedExternalWindow(selfPID: pid) else {
+                await MainActor.run { [weak self] in
+                    self?.showStatus("未检测到可收入的外部焦点标准窗口")
+                }
+                return
+            }
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.containerController?.ensureContainerVisible()
+                if self.managedWindowIDs.contains(focused.id) {
+                    self.selectWindow(focused.id, forceResize: true)
+                    self.showStatus("窗口已在容器中，已自动对齐")
+                } else {
+                    self.captureWindow(focused, activateImmediately: true)
+                }
+            }
+        }
+    }
+
+    // MARK: - Selection & Fast Tab Switching
+
+    func selectAppGroup(_ groupID: String) {
+        guard let group = appGroups.first(where: { $0.id == groupID }),
+              !group.windows.isEmpty else {
+            return
+        }
+        if let lastID = lastSelectedWindowByGroup[groupID],
+           group.windows.contains(where: { $0.id == lastID }) {
+            selectWindow(lastID)
+        } else if let first = group.windows.first {
+            selectWindow(first.id)
+        }
+    }
+
+    func selectWindow(_ windowID: CGWindowID, forceResize: Bool = false, unminimizeTarget: Bool = false) {
+        guard let (group, targetWindow) = findWindow(windowID) else { return }
+
+        let previousWindow = (activeWindowID != windowID) ? activeWindow : nil
+
+        if isWindowPickerPresented {
+            isWindowPickerPresented = false
+        }
+
+        selectedAppGroupID = group.id
+        activeWindowID = targetWindow.id
+        lastSelectedWindowByGroup[group.id] = targetWindow.id
+        containerController?.updateViewportPresentation()
+        activeWindowObserver?.observe(window: targetWindow)
+
+        activateAndOrderHostedWindow(
+            targetWindow,
+            previousWindow: previousWindow,
+            forceResize: forceResize,
+            unminimizeTarget: unminimizeTarget
+        )
+    }
+
+    func selectAdjacentTab(delta: Int) {
+        let flatWindows = allManagedWindows
+        guard flatWindows.count > 1 else { return }
+        let currentIndex = flatWindows.firstIndex(where: { $0.id == activeWindowID }) ?? 0
+        let nextIndex = (currentIndex + delta + flatWindows.count) % flatWindows.count
+        selectWindow(flatWindows[nextIndex].id)
+    }
+
+    // MARK: - Release & Close Windows
+
+    func releaseActiveWindow() {
+        guard let wid = activeWindowID else { return }
+        releaseWindow(wid, activateReleased: true)
+    }
+
+    func releaseWindow(_ windowID: CGWindowID, activateReleased: Bool = false) {
+        guard let (group, removedWindow) = removeManagedWindow(windowID) else { return }
+        manuallyReleasedWindowIDs.insert(windowID)
+        lastAppliedSizeByWindow.removeValue(forKey: windowID)
+        RecoveryStore.saveSnapshot(allManagedWindows)
+
+        let restoreFrame = ScreenCoordinateConverter.clampToVisibleScreen(removedWindow.originalFrame)
+        let nextSelection = chooseFallbackWindow(afterRemovingFrom: group.id)
+
+        suppressAXObserver(for: 0.3)
+        axMutationQueue.async {
+            AccessibilityBridge.setFrame(removedWindow.axElement, frame: restoreFrame)
+            if activateReleased {
+                AccessibilityBridge.raiseAndActivate(
+                    window: removedWindow.axElement,
+                    windowID: removedWindow.id,
+                    pid: removedWindow.pid
+                )
+            }
+        }
+
+        if let next = nextSelection {
+            selectWindow(next.id)
+        } else {
+            selectedAppGroupID = nil
+            activeWindowID = nil
+            activeWindowObserver?.stop()
+            containerController?.updateViewportPresentation()
+            refreshDiscoveredWindows()
+        }
+
+        showStatus("已移出并恢复原位：\(removedWindow.title)")
+    }
+
+    func releaseAllWindowsOfGroup(_ groupID: String) {
+        guard let groupIndex = appGroups.firstIndex(where: { $0.id == groupID }) else { return }
+        let removedGroup = appGroups.remove(at: groupIndex)
+        let windowsToRestore = removedGroup.windows
+        for win in windowsToRestore {
+            manuallyReleasedWindowIDs.insert(win.id)
+            lastAppliedSizeByWindow.removeValue(forKey: win.id)
+        }
+        lastSelectedWindowByGroup.removeValue(forKey: groupID)
+        RecoveryStore.saveSnapshot(allManagedWindows)
+
+        suppressAXObserver(for: 0.35)
+        axMutationQueue.async {
+            for win in windowsToRestore {
+                let restoreFrame = ScreenCoordinateConverter.clampToVisibleScreen(win.originalFrame)
+                AccessibilityBridge.setFrame(win.axElement, frame: restoreFrame)
+            }
+        }
+
+        if selectedAppGroupID == groupID {
+            if let fallbackGroup = appGroups.first {
+                selectAppGroup(fallbackGroup.id)
+            } else {
+                selectedAppGroupID = nil
+                activeWindowID = nil
+                activeWindowObserver?.stop()
+                containerController?.updateViewportPresentation()
+                refreshDiscoveredWindows()
+            }
+        }
+        showStatus("已释放 \(removedGroup.appName) 的全部窗口")
+    }
+
+    func releaseAllWindows(synchronously: Bool = false) {
+        let windowsToRestore = allManagedWindows
+        if !synchronously {
+            for win in windowsToRestore {
+                manuallyReleasedWindowIDs.insert(win.id)
+            }
+        }
+        appGroups.removeAll()
+        lastSelectedWindowByGroup.removeAll()
+        lastAppliedSizeByWindow.removeAll()
+        selectedAppGroupID = nil
+        activeWindowID = nil
+        activeWindowObserver?.stop()
+        RecoveryStore.clearSnapshot()
+        containerController?.updateViewportPresentation()
+
+        guard !windowsToRestore.isEmpty else { return }
+
+        let restoreWork: @Sendable () -> Void = {
+            for win in windowsToRestore {
+                let restoreFrame = ScreenCoordinateConverter.clampToVisibleScreen(win.originalFrame)
+                AccessibilityBridge.setFrame(win.axElement, frame: restoreFrame)
+            }
+        }
+
+        if synchronously {
+            restoreWork()
+        } else {
+            axMutationQueue.async(execute: restoreWork)
+            refreshDiscoveredWindows()
+            showStatus("已释放全部 \(windowsToRestore.count) 个窗口并恢复原布局")
+        }
+    }
+
+    func closeUnderlyingApplicationWindow(_ windowID: CGWindowID) {
+        guard let (group, target) = removeManagedWindow(windowID) else { return }
+        lastAppliedSizeByWindow.removeValue(forKey: windowID)
+        RecoveryStore.saveSnapshot(allManagedWindows)
+
+        let nextSelection = chooseFallbackWindow(afterRemovingFrom: group.id)
+        suppressAXObserver(for: 0.35)
+        axMutationQueue.async {
+            let safeRect = ScreenCoordinateConverter.clampToVisibleScreen(target.originalFrame)
+            AccessibilityBridge.setFrame(target.axElement, frame: safeRect)
+            AccessibilityBridge.raiseAndActivate(window: target.axElement, windowID: target.id, pid: target.pid)
+            AccessibilityBridge.closeWindow(target.axElement)
+        }
+
+        if let next = nextSelection {
+            selectWindow(next.id)
+        } else {
+            selectedAppGroupID = nil
+            activeWindowID = nil
+            activeWindowObserver?.stop()
+            containerController?.updateViewportPresentation()
+            refreshDiscoveredWindows()
+        }
+    }
+
+    func emergencyRescueAllOffScreenWindows() {
+        let pid = selfPID
+        releaseAllWindows(synchronously: false)
+        Task.detached(priority: .userInitiated) {
+            let rescued = RecoveryStore.rescueStrandedWindows(selfPID: pid, rescueAllOffScreen: true)
+            await MainActor.run { [weak self] in
+                self?.showStatus("紧急恢复完成，共救回 \(rescued) 个屏幕边缘/屏幕外窗口")
+                self?.refreshDiscoveredWindows()
+            }
+        }
+    }
+
+    // MARK: - Lockstep Interactive Container Drag & Resize
+
+    func beginInteractiveContainerTransform() {
+        isInteractiveContainerDraggingOrResizing = true
+        suppressAXObserver(for: 0.5)
+    }
+
+    func updateInteractiveContainerMove(proposedContainerAppKitFrame: CGRect) {
+        guard let controller = containerController else { return }
+
+        // If no hosted window is currently displayed in cutout, move the panel directly at 120Hz.
+        guard shouldUseTransparentViewportCutout, let active = activeWindow else {
+            controller.setDirectContainerFrame(proposedContainerAppKitFrame)
+            return
+        }
+
+        suppressAXObserver(for: 0.35)
+        let desiredViewportQuartz = controller.viewportQuartzRect(forContainerAppKitFrame: proposedContainerAppKitFrame)
+        let cachedSize = lastAppliedSizeByWindow[active.id] ?? desiredViewportQuartz.size
+
+        frameSyncCoalescer.schedule(
+            WindowFrameSyncCoalescer.SyncJob(
+                element: active.axElement,
+                windowID: active.id,
+                targetRect: desiredViewportQuartz,
+                cachedSize: cachedSize,
+                positionOnly: true,
+                onAppliedActualFrame: { [weak self] wid, actualQuartz in
+                    guard let self, self.activeWindowID == wid, self.shouldUseTransparentViewportCutout else { return }
+                    self.suppressAXObserver(for: 0.25)
+                    self.containerController?.wrapContainerAroundViewport(quartzRect: actualQuartz)
+                    self.containerController?.orderContainerAbove(windowID: wid)
+                }
+            )
+        )
+    }
+
+    func updateInteractiveContainerResize(proposedContainerAppKitFrame: CGRect) {
+        guard let controller = containerController else { return }
+
+        guard shouldUseTransparentViewportCutout, let active = activeWindow else {
+            controller.setDirectContainerFrame(proposedContainerAppKitFrame)
+            return
+        }
+
+        suppressAXObserver(for: 0.4)
+        let desiredViewportQuartz = controller.viewportQuartzRect(forContainerAppKitFrame: proposedContainerAppKitFrame)
+
+        frameSyncCoalescer.schedule(
+            WindowFrameSyncCoalescer.SyncJob(
+                element: active.axElement,
+                windowID: active.id,
+                targetRect: desiredViewportQuartz,
+                cachedSize: nil,
+                positionOnly: false,
+                onAppliedActualFrame: { [weak self] wid, actualQuartz in
+                    guard let self, self.activeWindowID == wid, self.shouldUseTransparentViewportCutout else { return }
+                    self.lastAppliedSizeByWindow[wid] = actualQuartz.size
+                    self.suppressAXObserver(for: 0.25)
+                    self.containerController?.wrapContainerAroundViewport(quartzRect: actualQuartz)
+                    self.containerController?.orderContainerAbove(windowID: wid)
+                }
+            )
+        )
+    }
+
+    func endInteractiveContainerTransform() {
+        isInteractiveContainerDraggingOrResizing = false
+        suppressAXObserver(for: 0.3)
+        if let active = activeWindow, shouldUseTransparentViewportCutout {
+            containerController?.orderContainerAbove(windowID: active.id)
+        }
+    }
+
+    func applyProgrammaticContainerFrame(_ targetContainerAppKitFrame: CGRect) {
+        guard let controller = containerController else { return }
+        controller.setDirectContainerFrame(targetContainerAppKitFrame)
+        if let active = activeWindow, shouldUseTransparentViewportCutout {
+            activateAndOrderHostedWindow(active, previousWindow: nil, forceResize: true)
+        }
+    }
+
+    func realignActiveWindowAndFocus() {
+        guard let active = activeWindow else { return }
+        activateAndOrderHostedWindow(active, previousWindow: nil, forceResize: true)
+    }
+
+    func containerWillMinimize() {
+        isContainerMinimized = true
+        guard let active = activeWindow else { return }
+        let parkingOrigin = ScreenCoordinateConverter.safeParkingOrigin()
+        suppressAXObserver(for: 0.35)
+        axMutationQueue.async {
+            AccessibilityBridge.parkWindow(active.axElement, at: parkingOrigin)
+        }
+    }
+
+    func containerDidDeminiaturize() {
+        isContainerMinimized = false
+        if let active = activeWindow, !isWindowPickerPresented {
+            activateAndOrderHostedWindow(active, previousWindow: nil, forceResize: true)
+        }
+    }
+
+    // MARK: - Internal Helpers
+
+    private func suppressAXObserver(for duration: TimeInterval) {
+        let target = CFAbsoluteTimeGetCurrent() + duration
+        if target > suppressAXMoveObserverUntil {
+            suppressAXMoveObserverUntil = target
+        }
+    }
+
+    private func activateAndOrderHostedWindow(
+        _ target: ManagedWindow,
+        previousWindow: ManagedWindow?,
+        forceResize: Bool = false,
+        unminimizeTarget: Bool = false
+    ) {
+        guard let controller = containerController else { return }
+        let viewportRect = controller.viewportQuartzRect()
+        let parkingOrigin = ScreenCoordinateConverter.safeParkingOrigin()
+        let cachedSize = forceResize ? nil : lastAppliedSizeByWindow[target.id]
+        let myPID = selfPID
+
+        isSwitchingWindow = true
+        suppressAXObserver(for: 0.60)
+        postSwitchBurialGuardUntil = CFAbsoluteTimeGetCurrent() + 0.75
+
+        // Keep WindowGear visible at the front during transition; never jump to target.id's old buried Z-order.
+        controller.keepContainerFrontNonActivating()
+
+        axMutationQueue.async { [weak self] in
+            // 1. Place & size the NEW target window into the viewport FIRST (while previousWindow still covers the hole)
+            //    so the viewport never flashes empty desktop/background, and target never raises at its parked corner first!
+            let actualRect = AccessibilityBridge.setFrame(
+                target.axElement,
+                frame: viewportRect,
+                skipSizeIfMatching: cachedSize,
+                interactive: !unminimizeTarget && cachedSize != nil
+            )
+
+            // 2. Raise & activate target directly over previousWindow at the exact viewport coordinates
+            AccessibilityBridge.raiseAndActivate(
+                window: target.axElement,
+                windowID: target.id,
+                pid: target.pid,
+                unminimizeFirst: unminimizeTarget
+            )
+
+            // 3. Only AFTER target is already covering the viewport, park previousWindow invisibly from underneath
+            if let prev = previousWindow, prev.id != target.id {
+                AccessibilityBridge.parkWindow(prev.axElement, at: parkingOrigin)
+            }
+
+            // 4. Wait up to ~240ms in short steps for WindowServer to confirm exact target.id is above other apps
+            var reachedFront = AccessibilityBridge.isExactWindowAboveOtherApps(
+                windowID: target.id,
+                pid: target.pid,
+                selfPID: myPID
+            )
+            if !reachedFront {
+                let waitSteps: [TimeInterval] = [0.025, 0.040, 0.055, 0.060, 0.060]
+                for (stepIdx, delay) in waitSteps.enumerated() {
+                    Thread.sleep(forTimeInterval: delay)
+                    if stepIdx == 1 {
+                        AccessibilityBridge.raiseAndActivate(
+                            window: target.axElement,
+                            windowID: target.id,
+                            pid: target.pid,
+                            unminimizeFirst: false
+                        )
+                    }
+                    if AccessibilityBridge.isExactWindowAboveOtherApps(
+                        windowID: target.id,
+                        pid: target.pid,
+                        selfPID: myPID
+                    ) {
+                        reachedFront = true
+                        break
+                    }
+                }
+            }
+
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.isSwitchingWindow = false
+                self.lastAppliedSizeByWindow[target.id] = actualRect.size
+                guard self.activeWindowID == target.id, self.shouldUseTransparentViewportCutout else { return }
+
+                self.suppressAXObserver(for: 0.35)
+                self.containerController?.wrapContainerAroundViewport(quartzRect: actualRect)
+
+                if reachedFront {
+                    self.containerController?.orderContainerAbove(windowID: target.id)
+                } else {
+                    self.containerController?.keepContainerFrontNonActivating()
+                }
+
+                // Follow-up settle pass in case a heavy app completes its first-resize raise slightly later
+                for settleDelayNs: UInt64 in [140_000_000, 320_000_000] {
+                    Task { @MainActor [weak self] in
+                        try? await Task.sleep(nanoseconds: settleDelayNs)
+                        guard let self,
+                              !self.isSwitchingWindow,
+                              self.activeWindowID == target.id,
+                              self.shouldUseTransparentViewportCutout else {
+                            return
+                        }
+                        if AccessibilityBridge.isExactWindowAboveOtherApps(
+                            windowID: target.id,
+                            pid: target.pid,
+                            selfPID: myPID
+                        ) {
+                            self.containerController?.orderContainerAbove(windowID: target.id)
+                        } else if CFAbsoluteTimeGetCurrent() < self.postSwitchBurialGuardUntil {
+                            self.containerController?.keepContainerFrontNonActivating()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func setupActiveWindowObserver() {
+        activeWindowObserver = ActiveWindowAXObserver { [weak self] event in
+            guard let self else { return }
+            switch event {
+            case .movedOrResized(let wid, let newQuartzFrame):
+                guard wid == self.activeWindowID,
+                      self.shouldUseTransparentViewportCutout,
+                      !self.isSwitchingWindow,
+                      !self.isInteractiveContainerDraggingOrResizing,
+                      CFAbsoluteTimeGetCurrent() > self.suppressAXMoveObserverUntil else {
+                    return
+                }
+                // Ignore if window was somehow parked
+                guard !ScreenCoordinateConverter.isEffectivelyOffScreen(newQuartzFrame) else { return }
+                self.lastAppliedSizeByWindow[wid] = newQuartzFrame.size
+                self.containerController?.wrapContainerAroundViewport(quartzRect: newQuartzFrame)
+                self.containerController?.orderContainerAbove(windowID: wid)
+
+            case .titleChanged(let wid, let newTitle):
+                self.updateWindowTitle(wid, title: newTitle)
+
+            case .destroyed(let wid):
+                self.handleWindowDestroyed(wid)
+            }
+        }
+    }
+
+    private func setupGlobalMouseMonitor() {
+        // Whenever the user clicks inside the hosted third-party window, macOS raises that window by 1 slot.
+        // Calling order(.above, relativeTo: activeWindowID) keeps our borderless chrome panel at Z(activeWindow) + 1
+        // (still below any child dialogs or other frontmost apps!).
+        globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseUp, .rightMouseUp]) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self,
+                      !self.isSwitchingWindow,
+                      !self.isContainerMinimized,
+                      self.shouldUseTransparentViewportCutout,
+                      let active = self.activeWindow else {
+                    return
+                }
+                // During the 0.75s post-switch window, never bury the container if target hasn't finished rising yet
+                if CFAbsoluteTimeGetCurrent() < self.postSwitchBurialGuardUntil &&
+                   !AccessibilityBridge.isExactWindowAboveOtherApps(windowID: active.id, pid: active.pid, selfPID: self.selfPID) {
+                    self.containerController?.keepContainerFrontNonActivating()
+                } else {
+                    self.containerController?.orderContainerAbove(windowID: active.id)
+                }
+            }
+        }
+    }
+
+    private func updateWindowTitle(_ wid: CGWindowID, title: String) {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        for gIdx in appGroups.indices {
+            if let wIdx = appGroups[gIdx].windows.firstIndex(where: { $0.id == wid }) {
+                if appGroups[gIdx].windows[wIdx].title != trimmed {
+                    appGroups[gIdx].windows[wIdx].title = trimmed
+                }
+                return
+            }
+        }
+    }
+
+    private func handleWindowDestroyed(_ wid: CGWindowID) {
+        let wasActive = (wid == activeWindowID)
+        guard let (group, _) = removeManagedWindow(wid) else { return }
+        lastAppliedSizeByWindow.removeValue(forKey: wid)
+        RecoveryStore.saveSnapshot(allManagedWindows)
+
+        if wasActive {
+            if let next = chooseFallbackWindow(afterRemovingFrom: group.id) {
+                selectWindow(next.id)
+            } else {
+                selectedAppGroupID = nil
+                activeWindowID = nil
+                activeWindowObserver?.stop()
+                containerController?.updateViewportPresentation()
+            }
+        }
+    }
+
+    private func insertManagedWindow(_ window: ManagedWindow) {
+        if let idx = appGroups.firstIndex(where: { $0.id == window.appGroupID }) {
+            appGroups[idx].windows.append(window)
+        } else {
+            let icon: NSImage
+            if let runningApp = NSRunningApplication(processIdentifier: window.pid) {
+                icon = AccessibilityBridge.appIcon(for: runningApp)
+            } else {
+                icon = NSWorkspace.shared.icon(for: .applicationBundle)
+            }
+            let newGroup = AppGroup(
+                id: window.appGroupID,
+                pid: window.pid,
+                bundleIdentifier: window.bundleIdentifier,
+                appName: window.appName,
+                icon: icon,
+                windows: [window]
+            )
+            appGroups.append(newGroup)
+        }
+    }
+
+    private func findWindow(_ windowID: CGWindowID) -> (AppGroup, ManagedWindow)? {
+        for group in appGroups {
+            if let win = group.windows.first(where: { $0.id == windowID }) {
+                return (group, win)
+            }
+        }
+        return nil
+    }
+
+    private func removeManagedWindow(_ windowID: CGWindowID) -> (AppGroup, ManagedWindow)? {
+        for gIdx in appGroups.indices {
+            if let wIdx = appGroups[gIdx].windows.firstIndex(where: { $0.id == windowID }) {
+                let groupSnapshot = appGroups[gIdx]
+                let removed = appGroups[gIdx].windows.remove(at: wIdx)
+                if appGroups[gIdx].windows.isEmpty {
+                    appGroups.remove(at: gIdx)
+                    lastSelectedWindowByGroup.removeValue(forKey: groupSnapshot.id)
+                } else if lastSelectedWindowByGroup[groupSnapshot.id] == windowID {
+                    lastSelectedWindowByGroup[groupSnapshot.id] = appGroups[gIdx].windows.last?.id
+                }
+                return (groupSnapshot, removed)
+            }
+        }
+        return nil
+    }
+
+    private func chooseFallbackWindow(afterRemovingFrom groupID: String) -> ManagedWindow? {
+        if let sameGroup = appGroups.first(where: { $0.id == groupID }),
+           let nextInSame = sameGroup.windows.last {
+            return nextInSame
+        }
+        if let firstGroup = appGroups.first {
+            if let remembered = lastSelectedWindowByGroup[firstGroup.id],
+               let match = firstGroup.windows.first(where: { $0.id == remembered }) {
+                return match
+            }
+            return firstGroup.windows.first
+        }
+        return nil
+    }
+
+    private func showStatus(_ message: String) {
+        statusMessage = message
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 2_800_000_000)
+            if self?.statusMessage == message {
+                self?.statusMessage = nil
+            }
+        }
+    }
+
+    // MARK: - Workspace Process Observers & Health Polling
+
+    private func setupWorkspaceObservers() {
+        let nc = NSWorkspace.shared.notificationCenter
+
+        let terminateObs = nc.addObserver(
+            forName: NSWorkspace.didTerminateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else {
+                return
+            }
+            let pid = app.processIdentifier
+            Task { @MainActor [weak self] in
+                self?.handleProcessTerminated(pid: pid)
+            }
+        }
+
+        let activateObs = nc.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else {
+                return
+            }
+            Task { @MainActor [weak self] in
+                self?.handleExternalApplicationActivated(app)
+            }
+        }
+
+        workspaceObservers = [terminateObs, activateObs]
+    }
+
+    private func handleProcessTerminated(pid: pid_t) {
+        let affectedIDs = allManagedWindows.filter { $0.pid == pid }.map(\.id)
+        guard !affectedIDs.isEmpty else { return }
+
+        var needsReselect = false
+        var lastGroupID = ""
+        for wid in affectedIDs {
+            if wid == activeWindowID {
+                needsReselect = true
+            }
+            lastAppliedSizeByWindow.removeValue(forKey: wid)
+            if let (group, _) = removeManagedWindow(wid) {
+                lastGroupID = group.id
+            }
+        }
+        RecoveryStore.saveSnapshot(allManagedWindows)
+
+        if needsReselect {
+            if let next = chooseFallbackWindow(afterRemovingFrom: lastGroupID) {
+                selectWindow(next.id)
+            } else {
+                selectedAppGroupID = nil
+                activeWindowID = nil
+                activeWindowObserver?.stop()
+                containerController?.updateViewportPresentation()
+            }
+        }
+    }
+
+    private func handleExternalApplicationActivated(_ app: NSRunningApplication) {
+        guard !isSwitchingWindow,
+              !isContainerMinimized,
+              !isWindowPickerPresented,
+              app.processIdentifier != selfPID,
+              !appGroups.isEmpty else {
+            return
+        }
+
+        let managedSet = managedWindowIDs
+        let currentActiveID = activeWindowID
+
+        Task.detached(priority: .userInitiated) {
+            try? await Task.sleep(nanoseconds: 50_000_000)
+            guard let focused = AccessibilityBridge.focusedWindow(of: app),
+                  managedSet.contains(focused.id) else {
+                return
+            }
+
+            await MainActor.run { [weak self] in
+                guard let self, !self.isSwitchingWindow, !self.isWindowPickerPresented else { return }
+                if focused.id == currentActiveID {
+                    self.containerController?.orderContainerAbove(windowID: focused.id)
+                } else {
+                    self.selectWindow(focused.id)
+                }
+            }
+        }
+    }
+
+    private func startTimers() {
+        permissionTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let nowTrusted = AccessibilityBridge.isTrusted(prompt: false)
+                if nowTrusted != self.isAccessibilityTrusted {
+                    self.isAccessibilityTrusted = nowTrusted
+                    self.containerController?.updateViewportPresentation()
+                    if nowTrusted {
+                        self.performStartupAutoCaptureIfNeeded()
+                        self.showStatus("辅助功能权限已就绪，现在可以添加窗口了")
+                    }
+                }
+            }
+        }
+
+        healthTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.pollManagedWindowsLivenessAndTitles()
+                self?.pollLiveAutoCaptureWindowsIfEnabled()
+            }
+        }
+    }
+
+    private func pollLiveAutoCaptureWindowsIfEnabled() {
+        guard isAccessibilityTrusted,
+              !isContainerMinimized,
+              autoCaptureStore.alsoAutoCaptureNewWindowsWhileRunning,
+              autoCaptureStore.hasAnyEnabledAutoCaptureRules else {
+            return
+        }
+
+        let excludedPIDs: Set<pid_t> = [selfPID]
+        let excludedWIDs = managedWindowIDs.union(manuallyReleasedWindowIDs)
+
+        Task.detached(priority: .utility) {
+            let sections = AccessibilityBridge.discoverWindows(
+                excludingPIDs: excludedPIDs,
+                excludingWindowIDs: excludedWIDs
+            )
+            guard !sections.isEmpty else { return }
+
+            await MainActor.run { [weak self] in
+                guard let self,
+                      self.autoCaptureStore.alsoAutoCaptureNewWindowsWhileRunning else {
+                    return
+                }
+                for section in sections {
+                    let bundleID = section.windows.first?.bundleIdentifier
+                    guard self.autoCaptureStore.isAutoCaptureEnabled(bundleIdentifier: bundleID, appName: section.appName) else {
+                        continue
+                    }
+                    for win in section.windows {
+                        guard !self.managedWindowIDs.contains(win.id),
+                              !self.manuallyReleasedWindowIDs.contains(win.id) else {
+                            continue
+                        }
+                        let shouldActivate = (self.activeWindowID == nil && !self.isWindowPickerPresented)
+                        self.captureWindow(win, activateImmediately: shouldActivate, isManualUserCapture: false)
+                    }
+                }
+            }
+        }
+    }
+
+    private func pollManagedWindowsLivenessAndTitles() {
+        let snapshot = allManagedWindows
+        guard !snapshot.isEmpty else { return }
+
+        Task.detached(priority: .utility) {
+            var deadIDs: [CGWindowID] = []
+            var updatedTitles: [CGWindowID: String] = [:]
+
+            for win in snapshot {
+                if !AccessibilityBridge.isWindowAlive(win.axElement, expectedWindowID: win.id) {
+                    deadIDs.append(win.id)
+                    continue
+                }
+                if let liveTitle = AccessibilityBridge.copyString(win.axElement, attribute: kAXTitleAttribute as String)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines),
+                   !liveTitle.isEmpty,
+                   liveTitle != win.title {
+                    updatedTitles[win.id] = liveTitle
+                }
+            }
+
+            guard !deadIDs.isEmpty || !updatedTitles.isEmpty else { return }
+            let deadIDsSnapshot = deadIDs
+            let updatedTitlesSnapshot = updatedTitles
+
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+
+                for (wid, newTitle) in updatedTitlesSnapshot {
+                    self.updateWindowTitle(wid, title: newTitle)
+                }
+
+                for wid in deadIDsSnapshot {
+                    self.handleWindowDestroyed(wid)
+                }
+            }
+        }
+    }
+}
