@@ -102,6 +102,11 @@ struct ViewportOverlayView: View {
                 HStack(spacing: 4) {
                     tabSwitchPill(.windowPicker, icon: "macwindow.badge.plus", badge: nil)
                     tabSwitchPill(
+                        .logicalGroups,
+                        icon: "folder.badge.gearshape",
+                        badge: store.logicalGroupStore.groups.isEmpty ? nil : "\(store.logicalGroupStore.groups.count)"
+                    )
+                    tabSwitchPill(
                         .autoCaptureRules,
                         icon: "bolt.badge.automatic",
                         badge: store.autoCaptureStore.rules.isEmpty ? nil : "\(store.autoCaptureStore.rules.count)"
@@ -147,9 +152,12 @@ struct ViewportOverlayView: View {
                 }
             }
 
-            if store.overlayTab == .windowPicker {
+            switch store.overlayTab {
+            case .windowPicker:
                 windowPickerBody
-            } else {
+            case .logicalGroups:
+                LogicalGroupsManagerView(store: store)
+            case .autoCaptureRules:
                 autoCaptureRulesBody
             }
         }
@@ -159,6 +167,9 @@ struct ViewportOverlayView: View {
     private func tabSwitchPill(_ tab: ViewportOverlayTab, icon: String, badge: String?) -> some View {
         let isSelected = store.overlayTab == tab
         return Button {
+            if tab != .logicalGroups {
+                store.activeLogicalGroupEditor = nil
+            }
             store.overlayTab = tab
         } label: {
             HStack(spacing: 6) {
@@ -293,6 +304,26 @@ struct ViewportOverlayView: View {
 
                 Spacer()
 
+                Button {
+                    store.openSmartLogicalGroupBuilder(fromDiscoveredSection: section)
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 10.5))
+                        Text("智能建组…")
+                            .font(.system(size: 11.5, weight: .medium))
+                    }
+                    .foregroundStyle(.white.opacity(0.86))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6)
+                            .fill(Color.white.opacity(0.08))
+                    )
+                }
+                .buttonStyle(.plain)
+                .help("基于此应用智能推导分组规则并自动拉取所有同类窗口（支持合并不同远端的同名应用）")
+
                 if section.windows.count > 1 {
                     Button {
                         store.captureAllWindows(in: section)
@@ -313,64 +344,78 @@ struct ViewportOverlayView: View {
 
             VStack(spacing: 5) {
                 ForEach(section.windows) { win in
-                    Button {
-                        store.captureWindow(win, activateImmediately: true)
-                    } label: {
-                        HStack(spacing: 10) {
-                            Image(systemName: "macwindow")
-                                .font(.system(size: 12))
-                                .foregroundStyle(.white.opacity(0.55))
+                    HStack(spacing: 8) {
+                        Button {
+                            store.captureWindow(win, activateImmediately: true)
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: "macwindow")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(.white.opacity(0.55))
 
-                            Text(win.title)
-                                .font(.system(size: 12.5))
-                                .foregroundStyle(.white.opacity(0.90))
-                                .lineLimit(1)
-                                .truncationMode(.middle)
+                                Text(win.title)
+                                    .font(.system(size: 12.5))
+                                    .foregroundStyle(.white.opacity(0.90))
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
 
-                            if win.isMinimized {
-                                Text("已最小化")
-                                    .font(.system(size: 10, weight: .medium))
-                                    .foregroundStyle(.orange)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 1.5)
-                                    .background(Capsule().fill(Color.orange.opacity(0.15)))
+                                if win.isMinimized {
+                                    Text("已最小化")
+                                        .font(.system(size: 10, weight: .medium))
+                                        .foregroundStyle(.orange)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 1.5)
+                                        .background(Capsule().fill(Color.orange.opacity(0.15)))
+                                }
+
+                                if win.isRemoteStreamWindow {
+                                    Text("等比防变形")
+                                        .font(.system(size: 10, weight: .medium))
+                                        .foregroundStyle(Color.cyan)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 1.5)
+                                        .background(Capsule().fill(Color.cyan.opacity(0.15)))
+                                }
+
+                                Spacer()
+
+                                Text("\(Int(win.frame.width))×\(Int(win.frame.height))")
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(.white.opacity(0.38))
+
+                                HStack(spacing: 3) {
+                                    Image(systemName: "plus.square.on.square")
+                                        .font(.system(size: 11))
+                                    Text("收入容器")
+                                        .font(.system(size: 11.5, weight: .medium))
+                                }
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .background(RoundedRectangle(cornerRadius: 6).fill(Color.accentColor.opacity(0.85)))
                             }
-
-                            if win.isRemoteStreamWindow {
-                                Text("等比防变形")
-                                    .font(.system(size: 10, weight: .medium))
-                                    .foregroundStyle(Color.cyan)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 1.5)
-                                    .background(Capsule().fill(Color.cyan.opacity(0.15)))
-                            }
-
-                            Spacer()
-
-                            Text("\(Int(win.frame.width))×\(Int(win.frame.height))")
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundStyle(.white.opacity(0.38))
-
-                            HStack(spacing: 3) {
-                                Image(systemName: "plus.square.on.square")
-                                    .font(.system(size: 11))
-                                Text("收入容器")
-                                    .font(.system(size: 11.5, weight: .medium))
-                            }
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 4)
-                            .background(RoundedRectangle(cornerRadius: 6).fill(Color.accentColor.opacity(0.85)))
+                            .contentShape(Rectangle())
                         }
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 7.5)
-                        .background(
-                            RoundedRectangle(cornerRadius: 7)
-                                .fill(Color.white.opacity(0.04))
-                        )
-                        .contentShape(Rectangle())
+                        .buttonStyle(.plain)
+
+                        Button {
+                            store.openSmartLogicalGroupBuilder(fromDiscoveredWindow: win)
+                        } label: {
+                            Image(systemName: "folder.badge.plus")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(.white.opacity(0.78))
+                                .frame(width: 28, height: 24)
+                                .background(RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(0.08)))
+                        }
+                        .buttonStyle(.plain)
+                        .help("以此窗口为样本智能建组 / 归入指定分组")
                     }
-                    .buttonStyle(.plain)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 7.5)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7)
+                            .fill(Color.white.opacity(0.04))
+                    )
                 }
             }
         }

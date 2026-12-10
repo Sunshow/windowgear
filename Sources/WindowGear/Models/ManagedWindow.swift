@@ -4,7 +4,10 @@ import ApplicationServices
 struct ManagedWindow: Identifiable, Equatable, @unchecked Sendable {
     let id: CGWindowID
     let pid: pid_t
-    let appGroupID: String
+    /// Immutable native per-application group ID (used when falling back from a logical/manual group).
+    let defaultAppGroupID: String
+    /// Effective sidebar group ID currently owning this window (single-ownership: manual pin > logical rule > defaultAppGroupID).
+    var appGroupID: String
     let bundleIdentifier: String?
     let appName: String
     var title: String
@@ -17,6 +20,7 @@ struct ManagedWindow: Identifiable, Equatable, @unchecked Sendable {
 
     static func == (lhs: ManagedWindow, rhs: ManagedWindow) -> Bool {
         lhs.id == rhs.id &&
+        lhs.appGroupID == rhs.appGroupID &&
         lhs.title == rhs.title &&
         lhs.originalFrame == rhs.originalFrame &&
         lhs.isRemoteStreamWindow == rhs.isRemoteStreamWindow &&
@@ -27,11 +31,14 @@ struct ManagedWindow: Identifiable, Equatable, @unchecked Sendable {
 
 struct AppGroup: Identifiable, @unchecked Sendable {
     let id: String
-    let pid: pid_t
-    let bundleIdentifier: String?
-    let appName: String
-    let icon: NSImage
-    let isRemoteStreamApp: Bool
+    var pid: pid_t
+    var bundleIdentifier: String?
+    var appName: String
+    var icon: NSImage
+    var isRemoteStreamApp: Bool
+    var isLogicalGroup: Bool = false
+    /// Optional SF Symbol name when `isLogicalGroup == true` and the group uses a custom symbol instead of `"auto"`.
+    var customIconSymbol: String? = nil
     var windows: [ManagedWindow]
 }
 

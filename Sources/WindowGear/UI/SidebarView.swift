@@ -178,20 +178,128 @@ struct SidebarView: View {
         .padding(.horizontal, 8)
     }
 
+    @ViewBuilder
+    private func groupIconView(for group: AppGroup, size: CGFloat) -> some View {
+        if let symbol = group.customIconSymbol {
+            ZStack {
+                RoundedRectangle(cornerRadius: size * 0.26)
+                    .fill(Color.accentColor.opacity(0.24))
+                    .frame(width: size, height: size)
+                Image(systemName: symbol)
+                    .font(.system(size: size * 0.50, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.92))
+            }
+        } else {
+            Image(nsImage: group.icon)
+                .resizable()
+                .interpolation(.high)
+                .frame(width: size, height: size)
+        }
+    }
+
+    private func sidebarContextActions(for group: AppGroup, isAppAutoEnabled: Bool) -> [FirstMouseClickSurface.ContextAction] {
+        let otherGroups = store.appGroups.filter { $0.id != group.id }
+
+        if group.isLogicalGroup {
+            let def = store.logicalGroupStore.group(forID: group.id)
+            var actions: [FirstMouseClickSurface.ContextAction] = [
+                .init("编辑分组规则…") {
+                    store.openEditLogicalGroupEditor(groupID: group.id)
+                }
+            ]
+            if let def, !def.isManualOnlyGroup {
+                actions.append(
+                    .init("立即拉取匹配窗口") {
+                        store.pullMatchingWindowsIntoLogicalGroup(group.id)
+                    }
+                )
+                actions.append(
+                    .init(def.autoCaptureMatchedWindows ? "✓ 自动收入匹配窗口（点击关闭）" : "开启自动收入匹配窗口") {
+                        store.toggleLogicalGroupAutoCapture(group.id)
+                    }
+                )
+            }
+            if !group.windows.isEmpty && !otherGroups.isEmpty {
+                let moveChildren = otherGroups.map { target in
+                    FirstMouseClickSurface.ContextAction(target.appName) {
+                        store.moveAllWindowsOfGroup(group.id, toGroupID: target.id)
+                    }
+                }
+                actions.append(.submenu("将组内窗口移入 ▸", hasSeparatorBefore: true, children: moveChildren))
+            }
+            actions.append(
+                .init("解散逻辑分组（窗口保留回退默认组）", hasSeparatorBefore: true) {
+                    store.deleteLogicalGroup(group.id)
+                }
+            )
+            if !group.windows.isEmpty {
+                actions.append(
+                    .init("释放该分组全部窗口", isDestructive: true) {
+                        store.releaseAllWindowsOfGroup(group.id)
+                    }
+                )
+            }
+            return actions
+        } else {
+            var actions: [FirstMouseClickSurface.ContextAction] = [
+                .init("智能建组并拉取同类窗口…") {
+                    store.openSmartLogicalGroupBuilder(fromAppGroup: group)
+                }
+            ]
+            var moveChildren: [FirstMouseClickSurface.ContextAction] = otherGroups.map { target in
+                FirstMouseClickSurface.ContextAction(target.appName) {
+                    store.moveAllWindowsOfGroup(group.id, toGroupID: target.id)
+                }
+            }
+            moveChildren.append(
+                .init("+ 新建自由分组并移入…", hasSeparatorBefore: !otherGroups.isEmpty) {
+                    store.openNewLogicalGroupEditor(
+                        asFreeManualGroup: true,
+                        seedWindowIDs: group.windows.map(\.id),
+                        suggestedName: group.appName
+                    )
+                }
+            )
+            actions.append(.submenu("合并 / 移入分组 ▸", children: moveChildren))
+            actions.append(
+                .init(
+                    isAppAutoEnabled ? "✓ 启动自动收入此应用（点击关闭）" : "开启启动自动收入此应用",
+                    hasSeparatorBefore: true
+                ) {
+                    store.toggleAutoCapture(for: group)
+                }
+            )
+            actions.append(
+                .init("收入该应用其余窗口") {
+                    store.captureRemainingWindowsOfGroup(group.id)
+                }
+            )
+            actions.append(
+                .init("释放该应用全部窗口", isDestructive: true) {
+                    store.releaseAllWindowsOfGroup(group.id)
+                }
+            )
+            return actions
+        }
+    }
+
     private func appGroupRow(_ group: AppGroup) -> some View {
         let isSelected = (store.selectedAppGroupID == group.id) && !store.isWindowPickerPresented
-        let isAutoEnabled = store.autoCaptureStore.isAutoCaptureEnabled(
-            bundleIdentifier: group.bundleIdentifier,
-            appName: group.appName
-        )
+        let logicalDef = group.isLogicalGroup ? store.logicalGroupStore.group(forID: group.id) : nil
+        let isAutoEnabled: Bool = {
+            if let logicalDef {
+                return !logicalDef.isManualOnlyGroup && logicalDef.autoCaptureMatchedWindows
+            }
+            return store.autoCaptureStore.isAutoCaptureEnabled(
+                bundleIdentifier: group.bundleIdentifier,
+                appName: group.appName
+            )
+        }()
 
         return Group {
             if store.isSidebarCollapsed {
                 ZStack(alignment: .topTrailing) {
-                    Image(nsImage: group.icon)
-                        .resizable()
-                        .interpolation(.high)
-                        .frame(width: 30, height: 30)
+                    groupIconView(for: group, size: 30)
                         .padding(8)
 
                     Text("\(group.windows.count)")
@@ -208,6 +316,11 @@ struct SidebarView: View {
                             .font(.system(size: 11))
                             .foregroundStyle(Color.green)
                             .offset(x: -3, y: -3)
+                    } else if group.isLogicalGroup {
+                        Image(systemName: "folder.circle.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(Color.cyan)
+                            .offset(x: -3, y: -3)
                     }
                 }
                 .frame(maxWidth: .infinity)
@@ -220,11 +333,8 @@ struct SidebarView: View {
                         .strokeBorder(isSelected ? Color.accentColor.opacity(0.75) : Color.clear, lineWidth: 1.2)
                 )
             } else {
-                HStack(spacing: 9) {
-                    Image(nsImage: group.icon)
-                        .resizable()
-                        .interpolation(.high)
-                        .frame(width: 24, height: 24)
+                HStack(spacing: 8) {
+                    groupIconView(for: group, size: 24)
 
                     Text(group.appName)
                         .font(.system(size: 12.5, weight: isSelected ? .semibold : .regular))
@@ -232,7 +342,12 @@ struct SidebarView: View {
                         .lineLimit(1)
                         .truncationMode(.tail)
 
-                    if group.isRemoteStreamApp {
+                    if group.isLogicalGroup {
+                        Image(systemName: logicalDef?.isManualOnlyGroup == true ? "folder.fill" : "sparkles")
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(Color.purple.opacity(0.92))
+                            .help(logicalDef?.ruleSummaryDescription ?? "自定义逻辑分组")
+                    } else if group.isRemoteStreamApp {
                         Text("远程")
                             .font(.system(size: 9.5, weight: .semibold))
                             .foregroundStyle(Color.cyan)
@@ -246,7 +361,7 @@ struct SidebarView: View {
                         Image(systemName: "bolt.fill")
                             .font(.system(size: 9.5))
                             .foregroundStyle(Color.green.opacity(0.9))
-                            .help("已开启启动自动收入")
+                            .help("已开启自动收入")
                     }
 
                     Spacer(minLength: 4)
@@ -278,23 +393,15 @@ struct SidebarView: View {
                 onClick: {
                     store.selectAppGroup(group.id)
                 },
-                contextActions: [
-                    .init(isAutoEnabled ? "✓ 启动自动收入（点击关闭）" : "开启启动自动收入此应用") {
-                        store.toggleAutoCapture(for: group)
-                    },
-                    .init("收入该应用其余窗口") {
-                        store.captureRemainingWindowsOfGroup(group.id)
-                    },
-                    .init("释放该应用全部窗口", isDestructive: true) {
-                        store.releaseAllWindowsOfGroup(group.id)
-                    }
-                ]
+                contextActions: sidebarContextActions(for: group, isAppAutoEnabled: isAutoEnabled)
             )
         )
         .help(
-            group.isRemoteStreamApp
-                ? "\(group.appName) · 远程串流（\(group.windows.count) 个窗口）"
-                : "\(group.appName)（\(group.windows.count) 个窗口）"
+            group.isLogicalGroup
+                ? "\(group.appName)（\(logicalDef?.ruleSummaryDescription ?? "逻辑分组") · \(group.windows.count) 个窗口）"
+                : (group.isRemoteStreamApp
+                    ? "\(group.appName) · 远程串流（\(group.windows.count) 个窗口）"
+                    : "\(group.appName)（\(group.windows.count) 个窗口）")
         )
     }
 
@@ -330,6 +437,25 @@ struct SidebarView: View {
                 .help("挑选要放入容器的窗口（快捷键 ⌃⌥⌘G 直接收入当前焦点窗口）")
 
                 if !store.isSidebarCollapsed {
+                    Image(systemName: "folder.badge.gearshape")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(store.isWindowPickerPresented && store.overlayTab == .logicalGroups ? Color.accentColor : .white.opacity(0.82))
+                        .frame(width: 32, height: 31)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8)
+                                .fill(store.isWindowPickerPresented && store.overlayTab == .logicalGroups ? Color.accentColor.opacity(0.22) : Color.white.opacity(0.08))
+                        )
+                        .overlay(
+                            FirstMouseClickSurface {
+                                if store.isWindowPickerPresented && store.overlayTab == .logicalGroups {
+                                    store.closeWindowPicker()
+                                } else {
+                                    store.openLogicalGroupsManager()
+                                }
+                            }
+                        )
+                        .help("新建或管理逻辑分组（规则/正则自动归组、自由分组）")
+
                     Image(systemName: "bolt.badge.automatic")
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundStyle(store.isWindowPickerPresented && store.overlayTab == .autoCaptureRules ? Color.accentColor : .white.opacity(0.82))
@@ -351,7 +477,7 @@ struct SidebarView: View {
                 }
             }
 
-            if !store.appGroups.isEmpty {
+            if !store.allManagedWindows.isEmpty {
                 Button {
                     store.releaseAllWindows(synchronously: false)
                 } label: {

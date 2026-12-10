@@ -141,4 +141,128 @@ final class WindowGearTests: XCTestCase {
         XCTAssertEqual(decoded.rules.count, 1)
         XCTAssertNil(decoded.rules.first?.aspectRatioLockOverride)
     }
+
+    func testLogicalGroupRuleAndRegexMatching() {
+        let remoteAntigravityGroup = LogicalGroupDefinition(
+            name: "Antigravity (远程)",
+            sourceScope: .remoteOnly,
+            combinator: .all,
+            conditions: [
+                LogicalGroupCondition(field: .appName, op: .startsWith, pattern: "Antigravity")
+            ]
+        )
+
+        // Matches remote Antigravity from Host A & Host B
+        XCTAssertTrue(
+            remoteAntigravityGroup.matches(
+                appName: "Antigravity",
+                windowTitle: "商品恢复上架失败原因排查 - seller - Antigravity",
+                bundleIdentifier: "ren.onekb.openuu.dockproxy.HOST_A__com.google.antigravity",
+                isRemoteStream: true
+            )
+        )
+        // Excludes local Antigravity due to .remoteOnly scope
+        XCTAssertFalse(
+            remoteAntigravityGroup.matches(
+                appName: "Antigravity",
+                windowTitle: "windowgear — Antigravity",
+                bundleIdentifier: "com.google.antigravity",
+                isRemoteStream: false
+            )
+        )
+
+        // Regex cross-app project group
+        let regexProjectGroup = LogicalGroupDefinition(
+            name: "Seller 项目",
+            sourceScope: .all,
+            combinator: .any,
+            conditions: [
+                LogicalGroupCondition(field: .windowTitle, op: .regex, pattern: "\\bseller\\b"),
+                LogicalGroupCondition(field: .bundleIdentifier, op: .equals, pattern: "com.custom.sellertool")
+            ]
+        )
+        XCTAssertTrue(
+            regexProjectGroup.matches(
+                appName: "Google Chrome",
+                windowTitle: "Seller Admin Console",
+                bundleIdentifier: "com.google.Chrome",
+                isRemoteStream: false
+            )
+        )
+        XCTAssertFalse(
+            regexProjectGroup.matches(
+                appName: "Google Chrome",
+                windowTitle: "Bestseller Books",
+                bundleIdentifier: "com.google.Chrome",
+                isRemoteStream: false
+            )
+        )
+
+        // Pure manual/free group (empty conditions) never auto-matches random windows
+        let freeGroup = LogicalGroupDefinition(name: "自由分组", conditions: [])
+        XCTAssertTrue(freeGroup.isManualOnlyGroup)
+        XCTAssertFalse(
+            freeGroup.matches(
+                appName: "Antigravity",
+                windowTitle: "Any Window",
+                bundleIdentifier: "com.google.antigravity",
+                isRemoteStream: false
+            )
+        )
+    }
+
+    func testSmartSuggestionsMergeMultiHostOpenUUWindowsAndExtractProjectKeyword() {
+        let remoteA = WindowMatchCandidate(
+            id: 5093,
+            appName: "Antigravity",
+            windowTitle: "商品恢复上架失败原因排查 - seller - Antigravity",
+            bundleIdentifier: "ren.onekb.openuu.dockproxy.428FBD8D__com.google.antigravity",
+            isRemoteStreamWindow: true,
+            isAlreadyManaged: false
+        )
+        let remoteB = WindowMatchCandidate(
+            id: 5110,
+            appName: "Antigravity",
+            windowTitle: "Merchant Login Device Limit - Antigravity",
+            bundleIdentifier: "ren.onekb.openuu.dockproxy.3486F94A__com.google.antigravity",
+            isRemoteStreamWindow: true,
+            isAlreadyManaged: false
+        )
+        let localAG = WindowMatchCandidate(
+            id: 3037,
+            appName: "Antigravity",
+            windowTitle: "windowgear - Antigravity",
+            bundleIdentifier: "com.google.antigravity",
+            isRemoteStreamWindow: false,
+            isAlreadyManaged: false
+        )
+        let chromeSeller = WindowMatchCandidate(
+            id: 4100,
+            appName: "Google Chrome",
+            windowTitle: "后台管理 - seller",
+            bundleIdentifier: "com.google.Chrome",
+            isRemoteStreamWindow: false,
+            isAlreadyManaged: false
+        )
+
+        let suggestions = LogicalGroupStore.generateSmartSuggestions(
+            from: remoteA,
+            allCandidates: [remoteA, remoteB, localAG, chromeSeller]
+        )
+
+        // 1. Recommended remote-only preset hits both remote Host A & Host B (2 windows)
+        let remoteOnlyPreset = suggestions.first { $0.id == "remote_same_app" }
+        XCTAssertNotNil(remoteOnlyPreset)
+        XCTAssertEqual(Set(remoteOnlyPreset?.matchedWindowIDs ?? []), Set([5093, 5110]))
+
+        // 2. All-hosts preset hits remote A + remote B + local Antigravity (3 windows)
+        let allSameAppPreset = suggestions.first { $0.id == "all_same_app" }
+        XCTAssertNotNil(allSameAppPreset)
+        XCTAssertEqual(Set(allSameAppPreset?.matchedWindowIDs ?? []), Set([5093, 5110, 3037]))
+
+        // 3. Title keyword extraction finds "seller" and matches both remoteA and Chrome "后台管理 - seller"
+        let sellerPreset = suggestions.first { $0.suggestedGroupName == "seller" }
+        XCTAssertNotNil(sellerPreset)
+        XCTAssertEqual(Set(sellerPreset?.matchedWindowIDs ?? []), Set([5093, 4100]))
+    }
 }

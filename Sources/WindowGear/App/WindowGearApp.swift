@@ -81,6 +81,7 @@ final class WindowGearAppDelegate: NSObject, NSApplicationDelegate {
         let menu = NSMenu()
         menu.addItem(withTitle: "显示 WindowGear 容器", action: #selector(menuShowContainer), keyEquivalent: "")
         menu.addItem(withTitle: "添加窗口...", action: #selector(menuOpenWindowPicker), keyEquivalent: "")
+        menu.addItem(withTitle: "逻辑分组管理...", action: #selector(menuOpenLogicalGroups), keyEquivalent: "")
         menu.addItem(withTitle: "自动收入规则设置...", action: #selector(menuOpenAutoCaptureRules), keyEquivalent: "")
         menu.addItem(NSMenuItem.separator())
 
@@ -142,6 +143,11 @@ final class WindowGearAppDelegate: NSObject, NSApplicationDelegate {
         addWin.target = self
         winMenu.addItem(addWin)
 
+        let logicalGroupsItem = NSMenuItem(title: "逻辑分组管理...", action: #selector(menuOpenLogicalGroups), keyEquivalent: "g")
+        logicalGroupsItem.keyEquivalentModifierMask = [.command, .shift]
+        logicalGroupsItem.target = self
+        winMenu.addItem(logicalGroupsItem)
+
         let autoRules = NSMenuItem(title: "自动收入规则设置...", action: #selector(menuOpenAutoCaptureRules), keyEquivalent: ",")
         autoRules.target = self
         winMenu.addItem(autoRules)
@@ -193,6 +199,11 @@ final class WindowGearAppDelegate: NSObject, NSApplicationDelegate {
     @objc private func menuOpenWindowPicker() {
         windowController.ensureContainerVisible()
         store.openWindowPicker()
+    }
+
+    @objc private func menuOpenLogicalGroups() {
+        windowController.ensureContainerVisible()
+        store.openLogicalGroupsManager()
     }
 
     @objc private func menuOpenAutoCaptureRules() {

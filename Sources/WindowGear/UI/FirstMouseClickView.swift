@@ -7,11 +7,48 @@ struct FirstMouseClickSurface: NSViewRepresentable {
     struct ContextAction {
         let title: String
         let isDestructive: Bool
-        let handler: () -> Void
+        let hasSeparatorBefore: Bool
+        let children: [ContextAction]
+        let handler: (() -> Void)?
 
-        init(_ title: String, isDestructive: Bool = false, handler: @escaping () -> Void) {
+        init(
+            _ title: String,
+            isDestructive: Bool = false,
+            hasSeparatorBefore: Bool = false,
+            handler: @escaping () -> Void
+        ) {
             self.title = title
             self.isDestructive = isDestructive
+            self.hasSeparatorBefore = hasSeparatorBefore
+            self.children = []
+            self.handler = handler
+        }
+
+        static func submenu(
+            _ title: String,
+            hasSeparatorBefore: Bool = false,
+            children: [ContextAction]
+        ) -> ContextAction {
+            ContextAction(
+                title: title,
+                isDestructive: false,
+                hasSeparatorBefore: hasSeparatorBefore,
+                children: children,
+                handler: nil
+            )
+        }
+
+        private init(
+            title: String,
+            isDestructive: Bool,
+            hasSeparatorBefore: Bool,
+            children: [ContextAction],
+            handler: (() -> Void)?
+        ) {
+            self.title = title
+            self.isDestructive = isDestructive
+            self.hasSeparatorBefore = hasSeparatorBefore
+            self.children = children
             self.handler = handler
         }
     }
@@ -34,6 +71,7 @@ struct FirstMouseClickSurface: NSViewRepresentable {
     final class ClickableNSView: NSView {
         var onClick: (() -> Void)?
         var contextActions: [ContextAction] = []
+        private var activeMenuHandlers: [() -> Void] = []
 
         override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
             true
@@ -79,24 +117,38 @@ struct FirstMouseClickSurface: NSViewRepresentable {
         }
 
         private func presentContextMenu(with event: NSEvent) {
+            activeMenuHandlers.removeAll(keepingCapacity: true)
+            let menu = buildMenu(from: contextActions)
+            NSMenu.popUpContextMenu(menu, with: event, for: self)
+        }
+
+        private func buildMenu(from actions: [ContextAction]) -> NSMenu {
             let menu = NSMenu()
             menu.appearance = NSAppearance(named: .darkAqua)
-            for (idx, action) in contextActions.enumerated() {
-                if action.isDestructive && idx > 0 {
+            for (idx, action) in actions.enumerated() {
+                if (action.isDestructive || action.hasSeparatorBefore) && idx > 0 {
                     menu.addItem(NSMenuItem.separator())
                 }
-                let item = NSMenuItem(title: action.title, action: #selector(invokeContextAction(_:)), keyEquivalent: "")
-                item.target = self
-                item.tag = idx
-                menu.addItem(item)
+                if !action.children.isEmpty {
+                    let item = NSMenuItem(title: action.title, action: nil, keyEquivalent: "")
+                    item.submenu = buildMenu(from: action.children)
+                    menu.addItem(item)
+                } else if let handler = action.handler {
+                    let tag = activeMenuHandlers.count
+                    activeMenuHandlers.append(handler)
+                    let item = NSMenuItem(title: action.title, action: #selector(invokeContextAction(_:)), keyEquivalent: "")
+                    item.target = self
+                    item.tag = tag
+                    menu.addItem(item)
+                }
             }
-            NSMenu.popUpContextMenu(menu, with: event, for: self)
+            return menu
         }
 
         @objc private func invokeContextAction(_ sender: NSMenuItem) {
             let idx = sender.tag
-            guard contextActions.indices.contains(idx) else { return }
-            contextActions[idx].handler()
+            guard activeMenuHandlers.indices.contains(idx) else { return }
+            activeMenuHandlers[idx]()
         }
     }
 }

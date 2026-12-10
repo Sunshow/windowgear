@@ -38,6 +38,18 @@ enum RemoteStreamDetector {
         return String(raw[..<dotIndex])
     }
 
+    /// Extracts the underlying remote application bundle identifier from an OpenUU DockProxy bundle ID,
+    /// e.g. `ren.onekb.openuu.dockproxy.428FBD8D-...__com.google.antigravity.g1` -> `com.google.antigravity`.
+    static func openUURemoteTargetBundleIdentifier(_ bundleIdentifier: String?) -> String? {
+        guard let normalized = normalizedBundleIdentifier(bundleIdentifier),
+              isOpenUUDockProxy(bundleIdentifier: normalized),
+              let sepRange = normalized.range(of: "__") else {
+            return nil
+        }
+        let suffix = String(normalized[sepRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        return suffix.isEmpty ? nil : suffix
+    }
+
     static func isOpenUUDockProxy(bundleIdentifier: String?, bundleURL: URL? = nil) -> Bool {
         if let bid = bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
            bid.hasPrefix(openUUDockProxyPrefix) {

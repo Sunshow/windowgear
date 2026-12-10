@@ -352,17 +352,50 @@ struct TabBarView: View {
 
     private func tabContextActions(for window: ManagedWindow) -> [FirstMouseClickSurface.ContextAction] {
         var actions: [FirstMouseClickSurface.ContextAction] = [
-            .init(window.isAspectRatioLocked ? "✓ 锁定原始比例（防串流变形）" : "锁定原始比例（防串流变形）") {
-                store.toggleAspectRatioLock(for: window.id)
+            .init("智能建组（拉取同类窗口）…") {
+                store.openSmartLogicalGroupBuilder(fromManagedWindow: window)
             }
         ]
+
+        let otherGroups = store.appGroups.filter { $0.id != window.appGroupID }
+        var moveChildren: [FirstMouseClickSurface.ContextAction] = otherGroups.map { target in
+            FirstMouseClickSurface.ContextAction(target.appName) {
+                store.moveWindowToGroup(windowID: window.id, targetGroupID: target.id)
+            }
+        }
+        moveChildren.append(
+            .init("+ 新建自由分组并移入…", hasSeparatorBefore: !otherGroups.isEmpty) {
+                store.openNewLogicalGroupEditor(
+                    asFreeManualGroup: true,
+                    seedWindowIDs: [window.id],
+                    suggestedName: window.appName
+                )
+            }
+        )
+        if store.hasManualGroupOverride(for: window.id) {
+            moveChildren.append(
+                .init("恢复自动 / 默认应用分组", hasSeparatorBefore: true) {
+                    store.clearManualGroupOverride(for: window.id)
+                }
+            )
+        }
+        actions.append(.submenu("移动到分组 ▸", children: moveChildren))
+
+        actions.append(
+            .init(
+                window.isAspectRatioLocked ? "✓ 锁定原始比例（防串流变形）" : "锁定原始比例（防串流变形）",
+                hasSeparatorBefore: true
+            ) {
+                store.toggleAspectRatioLock(for: window.id)
+            }
+        )
         if window.isAspectRatioLocked {
             actions.append(.init("容器贴合此窗口比例（消除留边）") {
                 store.snapContainerToWindowAspectRatio(window.id)
             })
         }
         actions.append(contentsOf: [
-            .init("移出容器（恢复原位）") {
+            .init("移出容器（恢复原位）", hasSeparatorBefore: true) {
                 store.releaseWindow(window.id, activateReleased: true)
             },
             .init("重新对齐到容器") {

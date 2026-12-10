@@ -31,7 +31,15 @@ extension ContainerWindowControlling {
 
 enum ViewportOverlayTab: String, CaseIterable {
     case windowPicker = "可收入窗口"
+    case logicalGroups = "逻辑分组"
     case autoCaptureRules = "自动收入规则"
+}
+
+struct LogicalGroupEditorContext: Equatable {
+    var draft: LogicalGroupDefinition
+    var isCreatingNew: Bool
+    var sampleCandidate: WindowMatchCandidate?
+    var seedWindowIDs: [CGWindowID]
 }
 
 @MainActor
@@ -55,6 +63,7 @@ final class WorkspaceStore: ObservableObject {
         }
     }
     @Published var overlayTab: ViewportOverlayTab = .windowPicker
+    @Published var activeLogicalGroupEditor: LogicalGroupEditorContext? = nil
     @Published var pendingAutoCapturePrompt: PendingAutoCapturePrompt? = nil {
         didSet {
             containerController?.updateAutoCapturePromptPresentation()
@@ -65,10 +74,13 @@ final class WorkspaceStore: ObservableObject {
     @Published var statusMessage: String?
 
     let autoCaptureStore = AutoCaptureRuleStore()
+    let logicalGroupStore = LogicalGroupStore()
     weak var containerController: ContainerWindowControlling?
 
     let selfPID: pid_t = ProcessInfo.processInfo.processIdentifier
     private var lastSelectedWindowByGroup: [String: CGWindowID] = [:]
+    /// Explicit session manual group pin (`windowID -> groupID`), taking priority over automatic rules until cleared.
+    private var manualWindowGroupOverrides: [CGWindowID: String] = [:]
     /// Remembers last applied Quartz size per window ID so tab switching skips redundant 3-step resizing when size already matches.
     private var lastAppliedSizeByWindow: [CGWindowID: CGSize] = [:]
     /// Cooldown timestamp preventing resize ping-pong when a remote stream window updates its own resolution externally.
@@ -77,6 +89,7 @@ final class WorkspaceStore: ObservableObject {
     private var manuallyReleasedWindowIDs: Set<CGWindowID> = []
     private var hasPerformedStartupAutoCapture: Bool = false
     private var autoCaptureCancellable: AnyCancellable?
+    private var logicalGroupCancellable: AnyCancellable?
 
     private let frameSyncCoalescer = WindowFrameSyncCoalescer()
     private let axMutationQueue = DispatchQueue(label: "com.sunshow.windowgear.ax-mutation", qos: .userInteractive)
@@ -99,6 +112,10 @@ final class WorkspaceStore: ObservableObject {
         self.autoCaptureCancellable = autoCaptureStore.objectWillChange.sink { [weak self] _ in
             self?.objectWillChange.send()
         }
+        self.logicalGroupCancellable = logicalGroupStore.objectWillChange.sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }
+        rebuildAppGroupsPreservingOrder()
         setupActiveWindowObserver()
         setupWorkspaceObservers()
         setupGlobalMouseMonitor()
@@ -182,7 +199,7 @@ final class WorkspaceStore: ObservableObject {
         }
         hasPerformedStartupAutoCapture = true
 
-        guard autoCaptureStore.hasAnyEnabledAutoCaptureRules else {
+        guard autoCaptureStore.hasAnyEnabledAutoCaptureRules || logicalGroupStore.hasAnyAutoCaptureGroups else {
             refreshDiscoveredWindows()
             return
         }
@@ -198,13 +215,28 @@ final class WorkspaceStore: ObservableObject {
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 var matchedWindows: [DiscoveredWindow] = []
-                var matchedAppNames: Set<String> = []
+                var matchedGroupLabels: Set<String> = []
 
                 for section in sections {
                     let bundleID = section.windows.first?.bundleIdentifier
-                    if self.autoCaptureStore.isAutoCaptureEnabled(bundleIdentifier: bundleID, appName: section.appName) {
-                        matchedWindows.append(contentsOf: section.windows)
-                        matchedAppNames.insert(section.appName)
+                    let appRuleEnabled = self.autoCaptureStore.isAutoCaptureEnabled(
+                        bundleIdentifier: bundleID,
+                        appName: section.appName
+                    )
+                    for win in section.windows {
+                        let matchedLogical = self.logicalGroupStore.firstMatchingGroup(
+                            appName: win.appName,
+                            windowTitle: win.title,
+                            bundleIdentifier: win.bundleIdentifier,
+                            isRemoteStream: win.isRemoteStreamWindow
+                        )
+                        if let lg = matchedLogical, lg.autoCaptureMatchedWindows {
+                            matchedWindows.append(win)
+                            matchedGroupLabels.insert(lg.name)
+                        } else if appRuleEnabled {
+                            matchedWindows.append(win)
+                            matchedGroupLabels.insert(section.appName)
+                        }
                     }
                 }
 
@@ -213,7 +245,7 @@ final class WorkspaceStore: ObservableObject {
                         let isLast = (idx == matchedWindows.count - 1)
                         self.captureWindow(win, activateImmediately: isLast, isManualUserCapture: false)
                     }
-                    self.showStatus("启动自动收入：已聚合 \(matchedAppNames.count) 个应用的 \(matchedWindows.count) 个窗口")
+                    self.showStatus("启动自动收入：已聚合 \(matchedGroupLabels.count) 个分组的 \(matchedWindows.count) 个窗口")
                 } else {
                     self.discoveredSections = sections
                 }
@@ -236,7 +268,20 @@ final class WorkspaceStore: ObservableObject {
             requestAccessibilityPermission()
             return
         }
+        activeLogicalGroupEditor = nil
         overlayTab = .windowPicker
+        isWindowPickerPresented = true
+        containerController?.bringContainerToFront(activateApp: true)
+        refreshDiscoveredWindows()
+    }
+
+    func openLogicalGroupsManager() {
+        guard isAccessibilityTrusted else {
+            requestAccessibilityPermission()
+            return
+        }
+        activeLogicalGroupEditor = nil
+        overlayTab = .logicalGroups
         isWindowPickerPresented = true
         containerController?.bringContainerToFront(activateApp: true)
         refreshDiscoveredWindows()
@@ -247,6 +292,7 @@ final class WorkspaceStore: ObservableObject {
             requestAccessibilityPermission()
             return
         }
+        activeLogicalGroupEditor = nil
         overlayTab = .autoCaptureRules
         isWindowPickerPresented = true
         containerController?.bringContainerToFront(activateApp: true)
@@ -255,6 +301,7 @@ final class WorkspaceStore: ObservableObject {
 
     func closeWindowPicker() {
         guard isWindowPickerPresented else { return }
+        activeLogicalGroupEditor = nil
         isWindowPickerPresented = false
         if let active = activeWindow {
             activateAndOrderHostedWindow(active, previousWindow: nil, forceResize: false)
@@ -319,10 +366,19 @@ final class WorkspaceStore: ObservableObject {
             appName: discovered.appName,
             defaultLocked: discovered.isRemoteStreamWindow
         )
+        let effectiveGroupID = resolveEffectiveGroupID(
+            windowID: discovered.id,
+            defaultAppGroupID: discovered.appGroupID,
+            appName: discovered.appName,
+            windowTitle: discovered.title,
+            bundleIdentifier: discovered.bundleIdentifier,
+            isRemoteStream: discovered.isRemoteStreamWindow
+        )
         let managed = ManagedWindow(
             id: discovered.id,
             pid: discovered.pid,
-            appGroupID: discovered.appGroupID,
+            defaultAppGroupID: discovered.appGroupID,
+            appGroupID: effectiveGroupID,
             bundleIdentifier: discovered.bundleIdentifier,
             appName: discovered.appName,
             title: discovered.title,
@@ -339,6 +395,7 @@ final class WorkspaceStore: ObservableObject {
 
         if activateImmediately {
             isWindowPickerPresented = false
+            activeLogicalGroupEditor = nil
             selectWindow(managed.id, forceResize: true, unminimizeTarget: discovered.isMinimized)
             if isManualUserCapture {
                 let prefix = lockAspect ? "已等比收入" : "已收入"
@@ -356,12 +413,15 @@ final class WorkspaceStore: ObservableObject {
         }
 
         if isManualUserCapture {
-            maybeOfferAutoCapturePrompt(
-                bundleIdentifier: discovered.bundleIdentifier,
-                appGroupID: discovered.appGroupID,
-                appName: discovered.appName,
-                pid: discovered.pid
-            )
+            let coveredByAutoLogicalGroup = (logicalGroupStore.group(forID: effectiveGroupID)?.autoCaptureMatchedWindows == true)
+            if !coveredByAutoLogicalGroup {
+                maybeOfferAutoCapturePrompt(
+                    bundleIdentifier: discovered.bundleIdentifier,
+                    appGroupID: discovered.appGroupID,
+                    appName: discovered.appName,
+                    pid: discovered.pid
+                )
+            }
         }
 
         refreshDiscoveredWindows()
@@ -480,6 +540,10 @@ final class WorkspaceStore: ObservableObject {
     }
 
     func captureRemainingWindowsOfGroup(_ groupID: String) {
+        if let logicalDef = logicalGroupStore.group(forID: groupID) {
+            pullMatchingWindowsIntoLogicalGroup(logicalDef.id)
+            return
+        }
         let excludedPIDs: Set<pid_t> = [selfPID]
         let excludedWIDs = managedWindowIDs
         Task.detached(priority: .userInitiated) {
@@ -531,8 +595,17 @@ final class WorkspaceStore: ObservableObject {
     // MARK: - Selection & Fast Tab Switching
 
     func selectAppGroup(_ groupID: String) {
-        guard let group = appGroups.first(where: { $0.id == groupID }),
-              !group.windows.isEmpty else {
+        guard let group = appGroups.first(where: { $0.id == groupID }) else {
+            return
+        }
+        guard !group.windows.isEmpty else {
+            if group.isLogicalGroup {
+                if let def = logicalGroupStore.group(forID: groupID), !def.isManualOnlyGroup {
+                    pullMatchingWindowsIntoLogicalGroup(groupID, openEditorIfNoneFound: true)
+                } else {
+                    openEditLogicalGroupEditor(groupID: groupID)
+                }
+            }
             return
         }
         if let lastID = lastSelectedWindowByGroup[groupID],
@@ -584,6 +657,7 @@ final class WorkspaceStore: ObservableObject {
     func releaseWindow(_ windowID: CGWindowID, activateReleased: Bool = false) {
         guard let (group, removedWindow) = removeManagedWindow(windowID) else { return }
         manuallyReleasedWindowIDs.insert(windowID)
+        manualWindowGroupOverrides.removeValue(forKey: windowID)
         lastAppliedSizeByWindow.removeValue(forKey: windowID)
         lastExternalAspectSyncAtByWindow.removeValue(forKey: windowID)
         RecoveryStore.saveSnapshot(allManagedWindows)
@@ -618,10 +692,20 @@ final class WorkspaceStore: ObservableObject {
 
     func releaseAllWindowsOfGroup(_ groupID: String) {
         guard let groupIndex = appGroups.firstIndex(where: { $0.id == groupID }) else { return }
-        let removedGroup = appGroups.remove(at: groupIndex)
-        let windowsToRestore = removedGroup.windows
+        let targetGroup = appGroups[groupIndex]
+        let windowsToRestore = targetGroup.windows
+        guard !windowsToRestore.isEmpty else {
+            showStatus("分组「\(targetGroup.appName)」当前没有已收入的窗口")
+            return
+        }
+        if targetGroup.isLogicalGroup {
+            appGroups[groupIndex].windows.removeAll()
+        } else {
+            appGroups.remove(at: groupIndex)
+        }
         for win in windowsToRestore {
             manuallyReleasedWindowIDs.insert(win.id)
+            manualWindowGroupOverrides.removeValue(forKey: win.id)
             lastAppliedSizeByWindow.removeValue(forKey: win.id)
             lastExternalAspectSyncAtByWindow.removeValue(forKey: win.id)
         }
@@ -637,7 +721,7 @@ final class WorkspaceStore: ObservableObject {
         }
 
         if selectedAppGroupID == groupID {
-            if let fallbackGroup = appGroups.first {
+            if let fallbackGroup = appGroups.first(where: { !$0.windows.isEmpty }) {
                 selectAppGroup(fallbackGroup.id)
             } else {
                 selectedAppGroupID = nil
@@ -647,7 +731,7 @@ final class WorkspaceStore: ObservableObject {
                 refreshDiscoveredWindows()
             }
         }
-        showStatus("已释放 \(removedGroup.appName) 的全部窗口")
+        showStatus("已释放「\(targetGroup.appName)」的全部窗口")
     }
 
     func releaseAllWindows(synchronously: Bool = false) {
@@ -657,6 +741,7 @@ final class WorkspaceStore: ObservableObject {
                 manuallyReleasedWindowIDs.insert(win.id)
             }
         }
+        manualWindowGroupOverrides.removeAll()
         appGroups.removeAll()
         lastSelectedWindowByGroup.removeAll()
         lastAppliedSizeByWindow.removeAll()
@@ -665,6 +750,9 @@ final class WorkspaceStore: ObservableObject {
         activeWindowID = nil
         activeWindowObserver?.stop()
         RecoveryStore.clearSnapshot()
+        if !synchronously {
+            rebuildAppGroupsPreservingOrder()
+        }
         containerController?.updateViewportPresentation()
 
         guard !windowsToRestore.isEmpty else { return }
@@ -687,6 +775,7 @@ final class WorkspaceStore: ObservableObject {
 
     func closeUnderlyingApplicationWindow(_ windowID: CGWindowID) {
         guard let (group, target) = removeManagedWindow(windowID) else { return }
+        manualWindowGroupOverrides.removeValue(forKey: windowID)
         lastAppliedSizeByWindow.removeValue(forKey: windowID)
         lastExternalAspectSyncAtByWindow.removeValue(forKey: windowID)
         RecoveryStore.saveSnapshot(allManagedWindows)
@@ -923,6 +1012,555 @@ final class WorkspaceStore: ObservableObject {
         controller.wrapContainerAroundViewport(quartzRect: snappedVP, cutoutQuartzRect: snappedVP)
         activateAndOrderHostedWindow(win, previousWindow: nil, forceResize: true)
         showStatus("容器已贴合窗口原始比例")
+    }
+
+    // MARK: - Logical Groups & Free Manual Grouping
+
+    /// Combined list of currently managed + discovered external windows for live rule preview and smart rule suggestions.
+    var allWindowMatchCandidates: [WindowMatchCandidate] {
+        var result: [WindowMatchCandidate] = []
+        var seen: Set<CGWindowID> = []
+
+        for win in allManagedWindows {
+            if seen.insert(win.id).inserted {
+                result.append(
+                    WindowMatchCandidate(
+                        id: win.id,
+                        appName: win.appName,
+                        windowTitle: win.title,
+                        bundleIdentifier: win.bundleIdentifier,
+                        isRemoteStreamWindow: win.isRemoteStreamWindow,
+                        isAlreadyManaged: true
+                    )
+                )
+            }
+        }
+        for section in discoveredSections {
+            for win in section.windows {
+                if seen.insert(win.id).inserted {
+                    result.append(
+                        WindowMatchCandidate(
+                            id: win.id,
+                            appName: win.appName,
+                            windowTitle: win.title,
+                            bundleIdentifier: win.bundleIdentifier,
+                            isRemoteStreamWindow: win.isRemoteStreamWindow,
+                            isAlreadyManaged: false
+                        )
+                    )
+                }
+            }
+        }
+        return result
+    }
+
+    func hasManualGroupOverride(for windowID: CGWindowID) -> Bool {
+        manualWindowGroupOverrides[windowID] != nil
+    }
+
+    func openNewLogicalGroupEditor(asFreeManualGroup: Bool = false, seedWindowIDs: [CGWindowID] = [], suggestedName: String = "") {
+        guard isAccessibilityTrusted else {
+            requestAccessibilityPermission()
+            return
+        }
+        let initialConditions: [LogicalGroupCondition] = asFreeManualGroup
+            ? []
+            : [LogicalGroupCondition(field: .appName, op: .startsWith, pattern: "")]
+        let draft = LogicalGroupDefinition(
+            name: suggestedName,
+            iconSymbol: LogicalGroupDefinition.autoIconSymbol,
+            isEnabled: true,
+            sourceScope: .all,
+            combinator: .all,
+            conditions: initialConditions,
+            autoCaptureMatchedWindows: !asFreeManualGroup
+        )
+        activeLogicalGroupEditor = LogicalGroupEditorContext(
+            draft: draft,
+            isCreatingNew: true,
+            sampleCandidate: nil,
+            seedWindowIDs: seedWindowIDs
+        )
+        overlayTab = .logicalGroups
+        isWindowPickerPresented = true
+        containerController?.bringContainerToFront(activateApp: true)
+        refreshDiscoveredWindows()
+    }
+
+    func openEditLogicalGroupEditor(groupID: String) {
+        guard let existing = logicalGroupStore.group(forID: groupID) else { return }
+        activeLogicalGroupEditor = LogicalGroupEditorContext(
+            draft: existing,
+            isCreatingNew: false,
+            sampleCandidate: nil,
+            seedWindowIDs: []
+        )
+        overlayTab = .logicalGroups
+        isWindowPickerPresented = true
+        containerController?.bringContainerToFront(activateApp: true)
+        refreshDiscoveredWindows()
+    }
+
+    func openSmartLogicalGroupBuilder(fromManagedWindow window: ManagedWindow) {
+        let candidate = WindowMatchCandidate(
+            id: window.id,
+            appName: window.appName,
+            windowTitle: window.title,
+            bundleIdentifier: window.bundleIdentifier,
+            isRemoteStreamWindow: window.isRemoteStreamWindow,
+            isAlreadyManaged: true
+        )
+        presentSmartBuilder(for: candidate, seedWindowIDs: [window.id])
+    }
+
+    func openSmartLogicalGroupBuilder(fromDiscoveredWindow window: DiscoveredWindow) {
+        let candidate = WindowMatchCandidate(
+            id: window.id,
+            appName: window.appName,
+            windowTitle: window.title,
+            bundleIdentifier: window.bundleIdentifier,
+            isRemoteStreamWindow: window.isRemoteStreamWindow,
+            isAlreadyManaged: false
+        )
+        presentSmartBuilder(for: candidate, seedWindowIDs: [window.id])
+    }
+
+    func openSmartLogicalGroupBuilder(fromDiscoveredSection section: DiscoveredAppSection) {
+        guard let sample = section.windows.first else { return }
+        let candidate = WindowMatchCandidate(
+            id: sample.id,
+            appName: sample.appName,
+            windowTitle: sample.title,
+            bundleIdentifier: sample.bundleIdentifier,
+            isRemoteStreamWindow: sample.isRemoteStreamWindow,
+            isAlreadyManaged: false
+        )
+        presentSmartBuilder(for: candidate, seedWindowIDs: section.windows.map(\.id))
+    }
+
+    func openSmartLogicalGroupBuilder(fromAppGroup group: AppGroup) {
+        if group.isLogicalGroup {
+            openEditLogicalGroupEditor(groupID: group.id)
+            return
+        }
+        guard let sample = group.windows.first else { return }
+        let candidate = WindowMatchCandidate(
+            id: sample.id,
+            appName: sample.appName,
+            windowTitle: sample.title,
+            bundleIdentifier: sample.bundleIdentifier,
+            isRemoteStreamWindow: sample.isRemoteStreamWindow,
+            isAlreadyManaged: true
+        )
+        presentSmartBuilder(for: candidate, seedWindowIDs: group.windows.map(\.id))
+    }
+
+    private func presentSmartBuilder(for sample: WindowMatchCandidate, seedWindowIDs: [CGWindowID]) {
+        guard isAccessibilityTrusted else {
+            requestAccessibilityPermission()
+            return
+        }
+        let suggestions = LogicalGroupStore.generateSmartSuggestions(
+            from: sample,
+            allCandidates: allWindowMatchCandidates
+        )
+        let preferred = suggestions.first
+        let draft = LogicalGroupDefinition(
+            name: preferred?.suggestedGroupName ?? sample.appName,
+            iconSymbol: LogicalGroupDefinition.autoIconSymbol,
+            isEnabled: true,
+            sourceScope: preferred?.sourceScope ?? .all,
+            combinator: preferred?.combinator ?? .all,
+            conditions: preferred?.conditions ?? [],
+            autoCaptureMatchedWindows: preferred?.autoCaptureMatchedWindows ?? true
+        )
+        activeLogicalGroupEditor = LogicalGroupEditorContext(
+            draft: draft,
+            isCreatingNew: true,
+            sampleCandidate: sample,
+            seedWindowIDs: seedWindowIDs
+        )
+        overlayTab = .logicalGroups
+        isWindowPickerPresented = true
+        containerController?.bringContainerToFront(activateApp: true)
+        refreshDiscoveredWindows()
+    }
+
+    func cancelLogicalGroupEditor() {
+        activeLogicalGroupEditor = nil
+    }
+
+    func saveLogicalGroupFromEditor(_ context: LogicalGroupEditorContext) {
+        let saved = logicalGroupStore.upsertGroup(context.draft)
+        let seedSet = Set(context.seedWindowIDs)
+
+        if saved.isManualOnlyGroup {
+            for wid in seedSet {
+                manualWindowGroupOverrides[wid] = saved.id
+            }
+        } else {
+            // Ensure explicitly seeded windows aren't pinned to a different group
+            for wid in seedSet {
+                if manualWindowGroupOverrides[wid] != nil {
+                    manualWindowGroupOverrides.removeValue(forKey: wid)
+                }
+            }
+        }
+
+        activeLogicalGroupEditor = nil
+        rebuildAppGroupsPreservingOrder()
+
+        let shouldPullExternal = (saved.isEnabled && !saved.isManualOnlyGroup && saved.autoCaptureMatchedWindows) || !seedSet.isEmpty
+        guard shouldPullExternal else {
+            let countInGroup = appGroups.first(where: { $0.id == saved.id })?.windows.count ?? 0
+            showStatus("已保存逻辑分组「\(saved.name)」（当前组内 \(countInGroup) 个窗口）")
+            return
+        }
+
+        let excludedPIDs: Set<pid_t> = [selfPID]
+        let excludedWIDs = managedWindowIDs
+        Task.detached(priority: .userInitiated) {
+            let sections = AccessibilityBridge.discoverWindows(
+                excludingPIDs: excludedPIDs,
+                excludingWindowIDs: excludedWIDs
+            )
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                var toCapture: [DiscoveredWindow] = []
+                for section in sections {
+                    for win in section.windows {
+                        let matchesRule = saved.isEnabled &&
+                            !saved.isManualOnlyGroup &&
+                            saved.autoCaptureMatchedWindows &&
+                            saved.matches(
+                                appName: win.appName,
+                                windowTitle: win.title,
+                                bundleIdentifier: win.bundleIdentifier,
+                                isRemoteStream: win.isRemoteStreamWindow
+                            )
+                        let isSeeded = seedSet.contains(win.id)
+                        if matchesRule || isSeeded {
+                            if saved.isManualOnlyGroup && isSeeded {
+                                self.manualWindowGroupOverrides[win.id] = saved.id
+                            }
+                            toCapture.append(win)
+                        }
+                    }
+                }
+
+                if !toCapture.isEmpty {
+                    for (idx, win) in toCapture.enumerated() {
+                        let isLast = (idx == toCapture.count - 1)
+                        self.captureWindow(win, activateImmediately: isLast, isManualUserCapture: false)
+                    }
+                    let totalInGroup = self.appGroups.first(where: { $0.id == saved.id })?.windows.count ?? toCapture.count
+                    self.showStatus("分组「\(saved.name)」已生效，共聚合 \(totalInGroup) 个窗口")
+                } else {
+                    self.rebuildAppGroupsPreservingOrder()
+                    if let grp = self.appGroups.first(where: { $0.id == saved.id }),
+                       let firstWin = grp.windows.first {
+                        self.selectWindow(firstWin.id)
+                        self.showStatus("分组「\(saved.name)」已生效，共聚合 \(grp.windows.count) 个窗口")
+                    } else {
+                        self.discoveredSections = sections
+                        self.showStatus("已保存分组「\(saved.name)」")
+                    }
+                }
+            }
+        }
+    }
+
+    func pullMatchingWindowsIntoLogicalGroup(_ groupID: String, openEditorIfNoneFound: Bool = false) {
+        guard let def = logicalGroupStore.group(forID: groupID) else { return }
+        if def.isManualOnlyGroup {
+            if openEditorIfNoneFound {
+                openWindowPicker()
+            }
+            showStatus("「\(def.name)」为自由分组，可右键任意窗口或从可收入列表移入")
+            return
+        }
+
+        rebuildAppGroupsPreservingOrder()
+        let excludedPIDs: Set<pid_t> = [selfPID]
+        let excludedWIDs = managedWindowIDs
+        Task.detached(priority: .userInitiated) {
+            let sections = AccessibilityBridge.discoverWindows(
+                excludingPIDs: excludedPIDs,
+                excludingWindowIDs: excludedWIDs
+            )
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                var matched: [DiscoveredWindow] = []
+                for section in sections {
+                    for win in section.windows where def.matches(
+                        appName: win.appName,
+                        windowTitle: win.title,
+                        bundleIdentifier: win.bundleIdentifier,
+                        isRemoteStream: win.isRemoteStreamWindow
+                    ) {
+                        matched.append(win)
+                    }
+                }
+                if !matched.isEmpty {
+                    for (idx, win) in matched.enumerated() {
+                        let isLast = (idx == matched.count - 1)
+                        self.captureWindow(win, activateImmediately: isLast, isManualUserCapture: false)
+                    }
+                    self.showStatus("已向「\(def.name)」拉取 \(matched.count) 个匹配窗口")
+                } else {
+                    self.discoveredSections = sections
+                    let currentCount = self.appGroups.first(where: { $0.id == groupID })?.windows.count ?? 0
+                    if currentCount == 0 && openEditorIfNoneFound {
+                        self.openEditLogicalGroupEditor(groupID: groupID)
+                    }
+                    self.showStatus("当前没有发现新的符合「\(def.name)」规则的外部窗口")
+                }
+            }
+        }
+    }
+
+    func toggleLogicalGroupEnabled(_ groupID: String) {
+        guard let existing = logicalGroupStore.group(forID: groupID) else { return }
+        let next = !existing.isEnabled
+        logicalGroupStore.setGroupEnabled(groupID, isEnabled: next)
+        rebuildAppGroupsPreservingOrder()
+        if next && existing.autoCaptureMatchedWindows && !existing.isManualOnlyGroup {
+            pullMatchingWindowsIntoLogicalGroup(groupID)
+        } else {
+            showStatus(next ? "已启用逻辑分组「\(existing.name)」" : "已暂停逻辑分组「\(existing.name)」规则匹配")
+        }
+    }
+
+    func toggleLogicalGroupAutoCapture(_ groupID: String) {
+        guard let existing = logicalGroupStore.group(forID: groupID) else { return }
+        let next = !existing.autoCaptureMatchedWindows
+        logicalGroupStore.setAutoCapture(groupID, enabled: next)
+        if next && existing.isEnabled && !existing.isManualOnlyGroup {
+            pullMatchingWindowsIntoLogicalGroup(groupID)
+        } else {
+            showStatus(next ? "已开启「\(existing.name)」自动收入匹配窗口" : "已关闭「\(existing.name)」自动收入匹配窗口")
+        }
+    }
+
+    func moveLogicalGroupPriority(groupID: String, delta: Int) {
+        logicalGroupStore.moveGroup(id: groupID, delta: delta)
+        rebuildAppGroupsPreservingOrder()
+    }
+
+    func deleteLogicalGroup(_ groupID: String) {
+        let name = logicalGroupStore.group(forID: groupID)?.name ?? "逻辑分组"
+        logicalGroupStore.removeGroup(id: groupID)
+        for (wid, targetGID) in Array(manualWindowGroupOverrides) where targetGID == groupID {
+            manualWindowGroupOverrides.removeValue(forKey: wid)
+        }
+        if activeLogicalGroupEditor?.draft.id == groupID {
+            activeLogicalGroupEditor = nil
+        }
+        rebuildAppGroupsPreservingOrder()
+        showStatus("已解散逻辑分组「\(name)」，组内窗口已自动回退默认应用分组")
+    }
+
+    func moveWindowToGroup(windowID: CGWindowID, targetGroupID: String) {
+        manualWindowGroupOverrides[windowID] = targetGroupID
+        rebuildAppGroupsPreservingOrder()
+        if activeWindowID == windowID {
+            selectedAppGroupID = targetGroupID
+            lastSelectedWindowByGroup[targetGroupID] = windowID
+        }
+        let targetName = appGroups.first(where: { $0.id == targetGroupID })?.appName
+            ?? logicalGroupStore.group(forID: targetGroupID)?.name
+            ?? "目标分组"
+        showStatus("已将窗口移入分组「\(targetName)」")
+    }
+
+    func captureDiscoveredWindowIntoGroup(_ discovered: DiscoveredWindow, targetGroupID: String) {
+        manualWindowGroupOverrides[discovered.id] = targetGroupID
+        captureWindow(discovered, activateImmediately: true, isManualUserCapture: true)
+    }
+
+    func moveAllWindowsOfGroup(_ sourceGroupID: String, toGroupID targetGroupID: String) {
+        guard sourceGroupID != targetGroupID,
+              let sourceGroup = appGroups.first(where: { $0.id == sourceGroupID }),
+              !sourceGroup.windows.isEmpty else {
+            return
+        }
+        for win in sourceGroup.windows {
+            manualWindowGroupOverrides[win.id] = targetGroupID
+        }
+        rebuildAppGroupsPreservingOrder()
+        let targetName = appGroups.first(where: { $0.id == targetGroupID })?.appName
+            ?? logicalGroupStore.group(forID: targetGroupID)?.name
+            ?? "目标分组"
+        showStatus("已将 \(sourceGroup.windows.count) 个窗口合并入「\(targetName)」")
+    }
+
+    func clearManualGroupOverride(for windowID: CGWindowID) {
+        guard manualWindowGroupOverrides.removeValue(forKey: windowID) != nil else { return }
+        rebuildAppGroupsPreservingOrder()
+        showStatus("已恢复窗口自动/默认分组")
+    }
+
+    private func resolveEffectiveGroupID(
+        windowID: CGWindowID,
+        defaultAppGroupID: String,
+        appName: String,
+        windowTitle: String,
+        bundleIdentifier: String?,
+        isRemoteStream: Bool
+    ) -> String {
+        if let manualGID = manualWindowGroupOverrides[windowID] {
+            if manualGID == defaultAppGroupID ||
+               logicalGroupStore.group(forID: manualGID) != nil ||
+               appGroups.contains(where: { $0.id == manualGID }) {
+                return manualGID
+            }
+            manualWindowGroupOverrides.removeValue(forKey: windowID)
+        }
+        if let matchedLogical = logicalGroupStore.firstMatchingGroup(
+            appName: appName,
+            windowTitle: windowTitle,
+            bundleIdentifier: bundleIdentifier,
+            isRemoteStream: isRemoteStream
+        ) {
+            return matchedLogical.id
+        }
+        return defaultAppGroupID
+    }
+
+    private func iconForLogicalGroup(_ def: LogicalGroupDefinition, memberWindows: [ManagedWindow]) -> (NSImage, String?) {
+        if def.iconSymbol == LogicalGroupDefinition.autoIconSymbol {
+            if let first = memberWindows.first,
+               let runningApp = NSRunningApplication(processIdentifier: first.pid) {
+                return (AccessibilityBridge.appIcon(for: runningApp), nil)
+            }
+            for section in discoveredSections {
+                for win in section.windows where def.matches(
+                    appName: win.appName,
+                    windowTitle: win.title,
+                    bundleIdentifier: win.bundleIdentifier,
+                    isRemoteStream: win.isRemoteStreamWindow
+                ) {
+                    return (section.icon, nil)
+                }
+            }
+            let fallback = NSImage(systemSymbolName: "square.stack.3d.up.fill", accessibilityDescription: def.name)
+                ?? NSWorkspace.shared.icon(for: .applicationBundle)
+            return (fallback, "square.stack.3d.up.fill")
+        }
+        let img = NSImage(systemSymbolName: def.iconSymbol, accessibilityDescription: def.name)
+            ?? NSWorkspace.shared.icon(for: .applicationBundle)
+        return (img, def.iconSymbol)
+    }
+
+    func rebuildAppGroupsPreservingOrder() {
+        let previousGroupsByID = Dictionary(uniqueKeysWithValues: appGroups.map { ($0.id, $0) })
+        let previousDefaultGroupOrder = appGroups.filter { !$0.isLogicalGroup }.map(\.id)
+        var flatWindows = appGroups.flatMap(\.windows)
+
+        // Two-pass check so manual overrides pointing to another non-logical group with windows remain valid
+        let knownLogicalIDs = Set(logicalGroupStore.groups.map(\.id))
+        let existingNonLogicalIDs = Set(previousDefaultGroupOrder)
+        for idx in flatWindows.indices {
+            let win = flatWindows[idx]
+            let resolvedGID: String
+            if let manualGID = manualWindowGroupOverrides[win.id],
+               (manualGID == win.defaultAppGroupID || knownLogicalIDs.contains(manualGID) || existingNonLogicalIDs.contains(manualGID)) {
+                resolvedGID = manualGID
+            } else {
+                manualWindowGroupOverrides.removeValue(forKey: win.id)
+                if let matchedLogical = logicalGroupStore.firstMatchingGroup(
+                    appName: win.appName,
+                    windowTitle: win.title,
+                    bundleIdentifier: win.bundleIdentifier,
+                    isRemoteStream: win.isRemoteStreamWindow
+                ) {
+                    resolvedGID = matchedLogical.id
+                } else {
+                    resolvedGID = win.defaultAppGroupID
+                }
+            }
+            flatWindows[idx].appGroupID = resolvedGID
+        }
+
+        var windowsByGroupID: [String: [ManagedWindow]] = [:]
+        for win in flatWindows {
+            windowsByGroupID[win.appGroupID, default: []].append(win)
+        }
+
+        var rebuilt: [AppGroup] = []
+        var addedGroupIDs: Set<String> = []
+
+        // 1. Saved Logical Groups in priority order
+        for def in logicalGroupStore.groups {
+            let members = windowsByGroupID[def.id] ?? []
+            let (icon, customSym) = iconForLogicalGroup(def, memberWindows: members)
+            let isRemote = def.sourceScope == .remoteOnly || (!members.isEmpty && members.allSatisfy(\.isRemoteStreamWindow))
+            rebuilt.append(
+                AppGroup(
+                    id: def.id,
+                    pid: members.first?.pid ?? 0,
+                    bundleIdentifier: nil,
+                    appName: def.name,
+                    icon: icon,
+                    isRemoteStreamApp: isRemote,
+                    isLogicalGroup: true,
+                    customIconSymbol: customSym,
+                    windows: members
+                )
+            )
+            addedGroupIDs.insert(def.id)
+        }
+
+        // 2. Remaining non-logical default app groups (preserving previous order, then newly uncovered default groups)
+        var orderedDefaultIDs: [String] = []
+        for gid in previousDefaultGroupOrder where !addedGroupIDs.contains(gid) {
+            if let members = windowsByGroupID[gid], !members.isEmpty {
+                orderedDefaultIDs.append(gid)
+                addedGroupIDs.insert(gid)
+            }
+        }
+        for win in flatWindows where !addedGroupIDs.contains(win.appGroupID) {
+            orderedDefaultIDs.append(win.appGroupID)
+            addedGroupIDs.insert(win.appGroupID)
+        }
+
+        for gid in orderedDefaultIDs {
+            guard let members = windowsByGroupID[gid], let sample = members.first else { continue }
+            let icon: NSImage
+            if let prev = previousGroupsByID[gid], !prev.isLogicalGroup {
+                icon = prev.icon
+            } else if let runningApp = NSRunningApplication(processIdentifier: sample.pid) {
+                icon = AccessibilityBridge.appIcon(for: runningApp)
+            } else {
+                icon = NSWorkspace.shared.icon(for: .applicationBundle)
+            }
+            rebuilt.append(
+                AppGroup(
+                    id: gid,
+                    pid: sample.pid,
+                    bundleIdentifier: sample.bundleIdentifier,
+                    appName: sample.appName,
+                    icon: icon,
+                    isRemoteStreamApp: RemoteStreamDetector.isOpenUUDockProxy(bundleIdentifier: sample.bundleIdentifier),
+                    isLogicalGroup: false,
+                    customIconSymbol: nil,
+                    windows: members
+                )
+            )
+        }
+
+        appGroups = rebuilt
+
+        if let activeID = activeWindowID,
+           let ownerGroup = appGroups.first(where: { $0.windows.contains(where: { $0.id == activeID }) }) {
+            selectedAppGroupID = ownerGroup.id
+            lastSelectedWindowByGroup[ownerGroup.id] = activeID
+        } else if let selID = selectedAppGroupID,
+                  appGroups.contains(where: { $0.id == selID && !$0.windows.isEmpty }) {
+            // Keep existing valid selection
+        } else {
+            selectedAppGroupID = appGroups.first(where: { !$0.windows.isEmpty })?.id
+        }
     }
 
     func containerWillMinimize() {
@@ -1232,6 +1870,7 @@ final class WorkspaceStore: ObservableObject {
 
     private func handleWindowDestroyed(_ wid: CGWindowID) {
         let wasActive = (wid == activeWindowID)
+        manualWindowGroupOverrides.removeValue(forKey: wid)
         guard let (group, _) = removeManagedWindow(wid) else { return }
         lastAppliedSizeByWindow.removeValue(forKey: wid)
         lastExternalAspectSyncAtByWindow.removeValue(forKey: wid)
@@ -1252,6 +1891,27 @@ final class WorkspaceStore: ObservableObject {
     private func insertManagedWindow(_ window: ManagedWindow) {
         if let idx = appGroups.firstIndex(where: { $0.id == window.appGroupID }) {
             appGroups[idx].windows.append(window)
+            if appGroups[idx].isLogicalGroup,
+               let def = logicalGroupStore.group(forID: window.appGroupID) {
+                let (icon, customSym) = iconForLogicalGroup(def, memberWindows: appGroups[idx].windows)
+                appGroups[idx].icon = icon
+                appGroups[idx].customIconSymbol = customSym
+                appGroups[idx].isRemoteStreamApp = def.sourceScope == .remoteOnly || appGroups[idx].windows.allSatisfy(\.isRemoteStreamWindow)
+            }
+        } else if let def = logicalGroupStore.group(forID: window.appGroupID) {
+            let (icon, customSym) = iconForLogicalGroup(def, memberWindows: [window])
+            let newGroup = AppGroup(
+                id: def.id,
+                pid: window.pid,
+                bundleIdentifier: nil,
+                appName: def.name,
+                icon: icon,
+                isRemoteStreamApp: def.sourceScope == .remoteOnly || window.isRemoteStreamWindow,
+                isLogicalGroup: true,
+                customIconSymbol: customSym,
+                windows: [window]
+            )
+            appGroups.append(newGroup)
         } else {
             let icon: NSImage
             if let runningApp = NSRunningApplication(processIdentifier: window.pid) {
@@ -1266,6 +1926,8 @@ final class WorkspaceStore: ObservableObject {
                 appName: window.appName,
                 icon: icon,
                 isRemoteStreamApp: RemoteStreamDetector.isOpenUUDockProxy(bundleIdentifier: window.bundleIdentifier),
+                isLogicalGroup: false,
+                customIconSymbol: nil,
                 windows: [window]
             )
             appGroups.append(newGroup)
@@ -1296,8 +1958,14 @@ final class WorkspaceStore: ObservableObject {
                 let groupSnapshot = appGroups[gIdx]
                 let removed = appGroups[gIdx].windows.remove(at: wIdx)
                 if appGroups[gIdx].windows.isEmpty {
-                    appGroups.remove(at: gIdx)
                     lastSelectedWindowByGroup.removeValue(forKey: groupSnapshot.id)
+                    if !appGroups[gIdx].isLogicalGroup {
+                        appGroups.remove(at: gIdx)
+                    } else if let def = logicalGroupStore.group(forID: groupSnapshot.id) {
+                        let (icon, customSym) = iconForLogicalGroup(def, memberWindows: [])
+                        appGroups[gIdx].icon = icon
+                        appGroups[gIdx].customIconSymbol = customSym
+                    }
                 } else if lastSelectedWindowByGroup[groupSnapshot.id] == windowID {
                     lastSelectedWindowByGroup[groupSnapshot.id] = appGroups[gIdx].windows.last?.id
                 }
@@ -1312,7 +1980,7 @@ final class WorkspaceStore: ObservableObject {
            let nextInSame = sameGroup.windows.last {
             return nextInSame
         }
-        if let firstGroup = appGroups.first {
+        if let firstGroup = appGroups.first(where: { !$0.windows.isEmpty }) {
             if let remembered = lastSelectedWindowByGroup[firstGroup.id],
                let match = firstGroup.windows.first(where: { $0.id == remembered }) {
                 return match
@@ -1377,6 +2045,7 @@ final class WorkspaceStore: ObservableObject {
             if wid == activeWindowID {
                 needsReselect = true
             }
+            manualWindowGroupOverrides.removeValue(forKey: wid)
             lastAppliedSizeByWindow.removeValue(forKey: wid)
             lastExternalAspectSyncAtByWindow.removeValue(forKey: wid)
             if let (group, _) = removeManagedWindow(wid) {
@@ -1452,10 +2121,11 @@ final class WorkspaceStore: ObservableObject {
     }
 
     private func pollLiveAutoCaptureWindowsIfEnabled() {
+        let hasLiveAppRules = autoCaptureStore.alsoAutoCaptureNewWindowsWhileRunning && autoCaptureStore.hasAnyEnabledAutoCaptureRules
+        let hasLiveLogicalGroups = logicalGroupStore.hasAnyAutoCaptureGroups
         guard isAccessibilityTrusted,
               !isContainerMinimized,
-              autoCaptureStore.alsoAutoCaptureNewWindowsWhileRunning,
-              autoCaptureStore.hasAnyEnabledAutoCaptureRules else {
+              (hasLiveAppRules || hasLiveLogicalGroups) else {
             return
         }
 
@@ -1470,20 +2140,36 @@ final class WorkspaceStore: ObservableObject {
             guard !sections.isEmpty else { return }
 
             await MainActor.run { [weak self] in
-                guard let self,
-                      self.autoCaptureStore.alsoAutoCaptureNewWindowsWhileRunning else {
-                    return
-                }
+                guard let self else { return }
+                let liveAppRulesActive = self.autoCaptureStore.alsoAutoCaptureNewWindowsWhileRunning && self.autoCaptureStore.hasAnyEnabledAutoCaptureRules
+                let liveLogicalActive = self.logicalGroupStore.hasAnyAutoCaptureGroups
+                guard liveAppRulesActive || liveLogicalActive else { return }
+
                 for section in sections {
                     let bundleID = section.windows.first?.bundleIdentifier
-                    guard self.autoCaptureStore.isAutoCaptureEnabled(bundleIdentifier: bundleID, appName: section.appName) else {
-                        continue
-                    }
+                    let appRuleMatches = liveAppRulesActive &&
+                        self.autoCaptureStore.isAutoCaptureEnabled(bundleIdentifier: bundleID, appName: section.appName)
+
                     for win in section.windows {
                         guard !self.managedWindowIDs.contains(win.id),
                               !self.manuallyReleasedWindowIDs.contains(win.id) else {
                             continue
                         }
+                        let logicalGroupMatches: Bool
+                        if liveLogicalActive,
+                           let matchedGroup = self.logicalGroupStore.firstMatchingGroup(
+                               appName: win.appName,
+                               windowTitle: win.title,
+                               bundleIdentifier: win.bundleIdentifier,
+                               isRemoteStream: win.isRemoteStreamWindow
+                           ),
+                           matchedGroup.autoCaptureMatchedWindows {
+                            logicalGroupMatches = true
+                        } else {
+                            logicalGroupMatches = false
+                        }
+
+                        guard appRuleMatches || logicalGroupMatches else { continue }
                         let shouldActivate = (self.activeWindowID == nil && !self.isWindowPickerPresented)
                         self.captureWindow(win, activateImmediately: shouldActivate, isManualUserCapture: false)
                     }
