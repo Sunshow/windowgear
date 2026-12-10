@@ -273,156 +273,11 @@ struct ViewportOverlayView: View {
         )
 
         return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 9) {
-                Image(nsImage: section.icon)
-                    .resizable()
-                    .interpolation(.high)
-                    .frame(width: 22, height: 22)
-
-                Text(section.appName)
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(.white)
-
-                if section.isRemoteStreamApp {
-                    Text("远程串流")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(Color.cyan)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(Capsule().fill(Color.cyan.opacity(0.16)))
-                }
-
-                Text("\(section.windows.count) 个窗口")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.white.opacity(0.5))
-
-                if isAutoEnabled {
-                    HStack(spacing: 3) {
-                        Image(systemName: "bolt.fill")
-                            .font(.system(size: 9))
-                        Text("启动自动收入")
-                            .font(.system(size: 10.5, weight: .medium))
-                    }
-                    .foregroundStyle(Color.green)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .background(Capsule().fill(Color.green.opacity(0.15)))
-                }
-
-                Spacer()
-
-                Button {
-                    store.openSmartLogicalGroupBuilder(fromDiscoveredSection: section)
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "sparkles")
-                            .font(.system(size: 10.5))
-                        Text("智能建组…")
-                            .font(.system(size: 11.5, weight: .medium))
-                    }
-                    .foregroundStyle(.white.opacity(0.86))
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 4)
-                    .background(
-                        RoundedRectangle(cornerRadius: 6)
-                            .fill(Color.white.opacity(0.08))
-                    )
-                }
-                .buttonStyle(.plain)
-                .help("基于此应用智能推导分组规则并自动拉取所有同类窗口（支持合并不同远端的同名应用）")
-
-                if section.windows.count > 1 {
-                    Button {
-                        store.captureAllWindows(in: section)
-                    } label: {
-                        Text("全部收入 (\(section.windows.count))")
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundStyle(Color.accentColor)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
-                            .background(
-                                RoundedRectangle(cornerRadius: 6)
-                                    .fill(Color.accentColor.opacity(0.16))
-                            )
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
+            discoveredSectionHeader(section: section, isAutoEnabled: isAutoEnabled)
 
             VStack(spacing: 5) {
                 ForEach(section.windows) { win in
-                    HStack(spacing: 8) {
-                        Button {
-                            store.captureWindow(win, activateImmediately: true)
-                        } label: {
-                            HStack(spacing: 10) {
-                                Image(systemName: "macwindow")
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(.white.opacity(0.55))
-
-                                Text(win.title)
-                                    .font(.system(size: 12.5))
-                                    .foregroundStyle(.white.opacity(0.90))
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-
-                                if win.isMinimized {
-                                    Text("已最小化")
-                                        .font(.system(size: 10, weight: .medium))
-                                        .foregroundStyle(.orange)
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 1.5)
-                                        .background(Capsule().fill(Color.orange.opacity(0.15)))
-                                }
-
-                                if win.isRemoteStreamWindow {
-                                    Text("等比防变形")
-                                        .font(.system(size: 10, weight: .medium))
-                                        .foregroundStyle(Color.cyan)
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 1.5)
-                                        .background(Capsule().fill(Color.cyan.opacity(0.15)))
-                                }
-
-                                Spacer()
-
-                                Text("\(Int(win.frame.width))×\(Int(win.frame.height))")
-                                    .font(.system(size: 11, design: .monospaced))
-                                    .foregroundStyle(.white.opacity(0.38))
-
-                                HStack(spacing: 3) {
-                                    Image(systemName: "plus.square.on.square")
-                                        .font(.system(size: 11))
-                                    Text("收入容器")
-                                        .font(.system(size: 11.5, weight: .medium))
-                                }
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 4)
-                                .background(RoundedRectangle(cornerRadius: 6).fill(Color.accentColor.opacity(0.85)))
-                            }
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-
-                        Button {
-                            store.openSmartLogicalGroupBuilder(fromDiscoveredWindow: win)
-                        } label: {
-                            Image(systemName: "folder.badge.plus")
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundStyle(.white.opacity(0.78))
-                                .frame(width: 28, height: 24)
-                                .background(RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(0.08)))
-                        }
-                        .buttonStyle(.plain)
-                        .help("以此窗口为样本智能建组 / 归入指定分组")
-                    }
-                    .padding(.horizontal, 11)
-                    .padding(.vertical, 7.5)
-                    .background(
-                        RoundedRectangle(cornerRadius: 7)
-                            .fill(Color.white.opacity(0.04))
-                    )
+                    discoveredWindowRow(win)
                 }
             }
         }
@@ -435,6 +290,150 @@ struct ViewportOverlayView: View {
                         .strokeBorder(Color.white.opacity(0.08), lineWidth: 1)
                 )
         )
+    }
+
+    private func discoveredSectionHeader(section: DiscoveredAppSection, isAutoEnabled: Bool) -> some View {
+        HStack(spacing: 9) {
+            Image(nsImage: section.icon)
+                .resizable()
+                .interpolation(.high)
+                .frame(width: 22, height: 22)
+
+            Text(section.appName)
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(Color.white)
+
+            if section.isRemoteStreamApp {
+                Text("远程串流")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(Color.cyan)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(Color.cyan.opacity(0.16)))
+            }
+
+            Text("\(section.windows.count) 个窗口")
+                .font(.system(size: 11))
+                .foregroundStyle(Color.white.opacity(0.5))
+
+            if isAutoEnabled {
+                HStack(spacing: 3) {
+                    Image(systemName: "bolt.fill")
+                        .font(.system(size: 9))
+                    Text("启动自动收入")
+                        .font(.system(size: 10.5, weight: .medium))
+                }
+                .foregroundStyle(Color.green)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2)
+                .background(Capsule().fill(Color.green.opacity(0.15)))
+            }
+
+            Spacer()
+
+            Button {
+                store.openSmartLogicalGroupBuilder(fromDiscoveredSection: section)
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 10.5))
+                    Text("智能建组…")
+                        .font(.system(size: 11.5, weight: .medium))
+                }
+                .foregroundStyle(Color.white.opacity(0.86))
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(0.08)))
+            }
+            .buttonStyle(.plain)
+            .help("基于此应用智能推导分组规则并自动拉取所有同类窗口（支持合并不同远端的同名应用）")
+
+            if section.windows.count > 1 {
+                Button {
+                    store.captureAllWindows(in: section)
+                } label: {
+                    Text("全部收入 (\(section.windows.count))")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(RoundedRectangle(cornerRadius: 6).fill(Color.accentColor.opacity(0.16)))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private func discoveredWindowRow(_ win: DiscoveredWindow) -> some View {
+        HStack(spacing: 8) {
+            Button {
+                store.captureWindow(win, activateImmediately: true)
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "macwindow")
+                        .font(.system(size: 12))
+                        .foregroundStyle(Color.white.opacity(0.55))
+
+                    Text(win.title)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(Color.white.opacity(0.90))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+
+                    if win.isMinimized {
+                        Text("已最小化")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(Color.orange)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(Capsule().fill(Color.orange.opacity(0.15)))
+                    }
+
+                    if win.isRemoteStreamWindow {
+                        Text("等比防变形")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(Color.cyan)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(Capsule().fill(Color.cyan.opacity(0.15)))
+                    }
+
+                    Spacer()
+
+                    Text("\(Int(win.frame.width))×\(Int(win.frame.height))")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(Color.white.opacity(0.38))
+
+                    HStack(spacing: 3) {
+                        Image(systemName: "plus.square.on.square")
+                            .font(.system(size: 11))
+                        Text("收入容器")
+                            .font(.system(size: 11.5, weight: .medium))
+                    }
+                    .foregroundStyle(Color.white)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(RoundedRectangle(cornerRadius: 6).fill(Color.accentColor.opacity(0.85)))
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                store.openSmartLogicalGroupBuilder(fromDiscoveredWindow: win)
+            } label: {
+                Image(systemName: "folder.badge.plus")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(Color.white.opacity(0.78))
+                    .frame(width: 28, height: 24)
+                    .background(RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(0.08)))
+            }
+            .buttonStyle(.plain)
+            .help("以此窗口为样本智能建组 / 归入指定分组")
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 7.5)
+        .background(RoundedRectangle(cornerRadius: 7).fill(Color.white.opacity(0.04)))
     }
 
     // MARK: - Tab 2: Auto-Capture Rules Management
@@ -507,7 +506,12 @@ struct ViewportOverlayView: View {
     }
 
     private func ruleRow(_ rule: AppAutoCaptureRule) -> some View {
-        HStack(spacing: 12) {
+        let autoFg: Color = rule.autoCaptureOnLaunch ? Color.green : Color.white.opacity(0.65)
+        let autoBg: Color = rule.autoCaptureOnLaunch ? Color.green.opacity(0.16) : Color.white.opacity(0.07)
+        let askFg: Color = rule.dontAskAgain ? Color.orange : Color.white.opacity(0.70)
+        let askBg: Color = rule.dontAskAgain ? Color.orange.opacity(0.14) : Color.white.opacity(0.07)
+
+        return HStack(spacing: 12) {
             Image(nsImage: iconForRule(rule))
                 .resizable()
                 .interpolation(.high)
@@ -517,7 +521,7 @@ struct ViewportOverlayView: View {
                 HStack(spacing: 6) {
                     Text(rule.appName)
                         .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(Color.white)
                     if RemoteStreamDetector.isOpenUUDockProxy(bundleIdentifier: rule.bundleIdentifier) {
                         Text("远程")
                             .font(.system(size: 10, weight: .semibold))
@@ -529,12 +533,11 @@ struct ViewportOverlayView: View {
                 }
                 Text(rule.bundleIdentifier ?? rule.id)
                     .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(.white.opacity(0.42))
+                    .foregroundStyle(Color.white.opacity(0.42))
             }
 
             Spacer()
 
-            // Toggle Auto-Capture on Launch
             Button {
                 store.autoCaptureStore.setAutoCapture(
                     enabled: !rule.autoCaptureOnLaunch,
@@ -548,17 +551,13 @@ struct ViewportOverlayView: View {
                     Text(rule.autoCaptureOnLaunch ? "启动自动收入：已开启" : "启动自动收入：已关闭")
                         .font(.system(size: 11.5, weight: .medium))
                 }
-                .foregroundStyle(rule.autoCaptureOnLaunch ? Color.green : .white.opacity(0.65))
+                .foregroundStyle(autoFg)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
-                .background(
-                    RoundedRectangle(cornerRadius: 7)
-                        .fill(rule.autoCaptureOnLaunch ? Color.green.opacity(0.16) : Color.white.opacity(0.07))
-                )
+                .background(RoundedRectangle(cornerRadius: 7).fill(autoBg))
             }
             .buttonStyle(.plain)
 
-            // Toggle "Don't ask again" when auto-capture is off
             if !rule.autoCaptureOnLaunch {
                 Button {
                     store.autoCaptureStore.setDontAskAgain(
@@ -569,24 +568,20 @@ struct ViewportOverlayView: View {
                 } label: {
                     Text(rule.dontAskAgain ? "已设不再提醒（点击恢复）" : "每次收入时提醒")
                         .font(.system(size: 11.5))
-                        .foregroundStyle(rule.dontAskAgain ? Color.orange : .white.opacity(0.70))
+                        .foregroundStyle(askFg)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 5)
-                        .background(
-                            RoundedRectangle(cornerRadius: 7)
-                                .fill(rule.dontAskAgain ? Color.orange.opacity(0.14) : Color.white.opacity(0.07))
-                        )
+                        .background(RoundedRectangle(cornerRadius: 7).fill(askBg))
                 }
                 .buttonStyle(.plain)
             }
 
-            // Delete rule
             Button {
                 store.autoCaptureStore.removeRule(id: rule.id)
             } label: {
                 Image(systemName: "trash")
                     .font(.system(size: 12))
-                    .foregroundStyle(.white.opacity(0.50))
+                    .foregroundStyle(Color.white.opacity(0.50))
                     .frame(width: 28, height: 28)
                     .background(RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(0.06)))
             }

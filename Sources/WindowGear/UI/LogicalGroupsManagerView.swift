@@ -131,6 +131,7 @@ struct LogicalGroupsManagerView: View {
         let symbolName = (group.iconSymbol == LogicalGroupDefinition.autoIconSymbol)
             ? "square.stack.3d.up.fill"
             : group.iconSymbol
+        let iconFg: Color = group.isEnabled ? Color.accentColor : Color.white.opacity(0.42)
 
         return HStack(spacing: 12) {
             ZStack {
@@ -139,130 +140,14 @@ struct LogicalGroupsManagerView: View {
                     .frame(width: 34, height: 34)
                 Image(systemName: symbolName)
                     .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(group.isEnabled ? Color.accentColor : .white.opacity(0.42))
+                    .foregroundStyle(iconFg)
             }
 
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 7) {
-                    Text(group.name)
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundStyle(group.isEnabled ? .white : .white.opacity(0.55))
-
-                    Text(group.isManualOnlyGroup ? "自由分组" : "规则分组")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(group.isManualOnlyGroup ? Color.orange : Color.cyan)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 1.5)
-                        .background(
-                            Capsule().fill((group.isManualOnlyGroup ? Color.orange : Color.cyan).opacity(0.15))
-                        )
-
-                    Text("组内 \(currentMemberCount) 个窗口")
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.58))
-                }
-
-                Text(group.ruleSummaryDescription)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.white.opacity(0.50))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-            }
+            logicalGroupRowInfo(group: group, currentMemberCount: currentMemberCount)
 
             Spacer()
 
-            if totalCount > 1 {
-                HStack(spacing: 3) {
-                    Button {
-                        store.moveLogicalGroupPriority(groupID: group.id, delta: -1)
-                    } label: {
-                        Image(systemName: "chevron.up")
-                            .font(.system(size: 10.5, weight: .bold))
-                            .foregroundStyle(.white.opacity(index > 0 ? 0.72 : 0.22))
-                            .frame(width: 24, height: 26)
-                            .background(RoundedRectangle(cornerRadius: 5).fill(Color.white.opacity(0.06)))
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(index == 0)
-                    .help("上移分组优先级")
-
-                    Button {
-                        store.moveLogicalGroupPriority(groupID: group.id, delta: 1)
-                    } label: {
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 10.5, weight: .bold))
-                            .foregroundStyle(.white.opacity(index < totalCount - 1 ? 0.72 : 0.22))
-                            .frame(width: 24, height: 26)
-                            .background(RoundedRectangle(cornerRadius: 5).fill(Color.white.opacity(0.06)))
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(index >= totalCount - 1)
-                    .help("下移分组优先级")
-                }
-            }
-
-            if !group.isManualOnlyGroup {
-                Button {
-                    store.toggleLogicalGroupAutoCapture(group.id)
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: group.autoCaptureMatchedWindows ? "bolt.fill" : "bolt.slash")
-                            .font(.system(size: 10.5))
-                        Text(group.autoCaptureMatchedWindows ? "自动收入" : "仅已收入归组")
-                            .font(.system(size: 11, weight: .medium))
-                    }
-                    .foregroundStyle(group.autoCaptureMatchedWindows ? Color.green : .white.opacity(0.65))
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 5)
-                    .background(
-                        RoundedRectangle(cornerRadius: 6)
-                            .fill(group.autoCaptureMatchedWindows ? Color.green.opacity(0.15) : Color.white.opacity(0.07))
-                    )
-                }
-                .buttonStyle(.plain)
-                .help("开启后建组与运行期间新打开的匹配窗口都会自动收入此分组")
-
-                Button {
-                    store.pullMatchingWindowsIntoLogicalGroup(group.id)
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "arrow.down.to.line.compact")
-                            .font(.system(size: 11))
-                        Text("拉取")
-                            .font(.system(size: 11, weight: .medium))
-                    }
-                    .foregroundStyle(.white.opacity(0.85))
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 5)
-                    .background(RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(0.08)))
-                }
-                .buttonStyle(.plain)
-                .help("立即扫描并拉取当前打开的符合此分组规则的外部窗口")
-            }
-
-            Button {
-                store.openEditLogicalGroupEditor(groupID: group.id)
-            } label: {
-                Text("编辑")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.88))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(0.09)))
-            }
-            .buttonStyle(.plain)
-
-            Button {
-                store.deleteLogicalGroup(group.id)
-            } label: {
-                Image(systemName: "trash")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.white.opacity(0.52))
-                    .frame(width: 28, height: 28)
-                    .background(RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(0.06)))
-            }
-            .buttonStyle(.plain)
-            .help("解散逻辑分组（已收入窗口不会关闭，会自动回退默认应用分组）")
+            logicalGroupRowActions(group: group, index: index, totalCount: totalCount)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 11)
@@ -274,6 +159,132 @@ struct LogicalGroupsManagerView: View {
                         .strokeBorder(Color.white.opacity(0.08), lineWidth: 1)
                 )
         )
+    }
+
+    private func logicalGroupRowInfo(group: LogicalGroupDefinition, currentMemberCount: Int) -> some View {
+        let titleColor: Color = group.isEnabled ? Color.white : Color.white.opacity(0.55)
+        let badgeTint: Color = group.isManualOnlyGroup ? Color.orange : Color.cyan
+
+        return VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 7) {
+                Text(group.name)
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(titleColor)
+
+                Text(group.isManualOnlyGroup ? "自由分组" : "规则分组")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(badgeTint)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1.5)
+                    .background(Capsule().fill(badgeTint.opacity(0.15)))
+
+                Text("组内 \(currentMemberCount) 个窗口")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(Color.white.opacity(0.58))
+            }
+
+            Text(group.ruleSummaryDescription)
+                .font(.system(size: 11.5))
+                .foregroundStyle(Color.white.opacity(0.50))
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
+    }
+
+    @ViewBuilder
+    private func logicalGroupRowActions(group: LogicalGroupDefinition, index: Int, totalCount: Int) -> some View {
+        if totalCount > 1 {
+            HStack(spacing: 3) {
+                Button {
+                    store.moveLogicalGroupPriority(groupID: group.id, delta: -1)
+                } label: {
+                    Image(systemName: "chevron.up")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .foregroundStyle(Color.white.opacity(index > 0 ? 0.72 : 0.22))
+                        .frame(width: 24, height: 26)
+                        .background(RoundedRectangle(cornerRadius: 5).fill(Color.white.opacity(0.06)))
+                }
+                .buttonStyle(.plain)
+                .disabled(index == 0)
+                .help("上移分组优先级")
+
+                Button {
+                    store.moveLogicalGroupPriority(groupID: group.id, delta: 1)
+                } label: {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .foregroundStyle(Color.white.opacity(index < totalCount - 1 ? 0.72 : 0.22))
+                        .frame(width: 24, height: 26)
+                        .background(RoundedRectangle(cornerRadius: 5).fill(Color.white.opacity(0.06)))
+                }
+                .buttonStyle(.plain)
+                .disabled(index >= totalCount - 1)
+                .help("下移分组优先级")
+            }
+        }
+
+        if !group.isManualOnlyGroup {
+            let autoFg: Color = group.autoCaptureMatchedWindows ? Color.green : Color.white.opacity(0.65)
+            let autoBg: Color = group.autoCaptureMatchedWindows ? Color.green.opacity(0.15) : Color.white.opacity(0.07)
+
+            Button {
+                store.toggleLogicalGroupAutoCapture(group.id)
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: group.autoCaptureMatchedWindows ? "bolt.fill" : "bolt.slash")
+                        .font(.system(size: 10.5))
+                    Text(group.autoCaptureMatchedWindows ? "自动收入" : "仅已收入归组")
+                        .font(.system(size: 11, weight: .medium))
+                }
+                .foregroundStyle(autoFg)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(RoundedRectangle(cornerRadius: 6).fill(autoBg))
+            }
+            .buttonStyle(.plain)
+            .help("开启后建组与运行期间新打开的匹配窗口都会自动收入此分组")
+
+            Button {
+                store.pullMatchingWindowsIntoLogicalGroup(group.id)
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "arrow.down.to.line.compact")
+                        .font(.system(size: 11))
+                    Text("拉取")
+                        .font(.system(size: 11, weight: .medium))
+                }
+                .foregroundStyle(Color.white.opacity(0.85))
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(0.08)))
+            }
+            .buttonStyle(.plain)
+            .help("立即扫描并拉取当前打开的符合此分组规则的外部窗口")
+        }
+
+        Button {
+            store.openEditLogicalGroupEditor(groupID: group.id)
+        } label: {
+            Text("编辑")
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(Color.white.opacity(0.88))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(0.09)))
+        }
+        .buttonStyle(.plain)
+
+        Button {
+            store.deleteLogicalGroup(group.id)
+        } label: {
+            Image(systemName: "trash")
+                .font(.system(size: 12))
+                .foregroundStyle(Color.white.opacity(0.52))
+                .frame(width: 28, height: 28)
+                .background(RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(0.06)))
+        }
+        .buttonStyle(.plain)
+        .help("解散逻辑分组（已收入窗口不会关闭，会自动回退默认应用分组）")
     }
 }
 
@@ -429,113 +440,25 @@ private struct LogicalGroupEditorSheetView: View {
     // MARK: - Section 1: Smart Suggestions & 1-Click Join Existing Group
 
     private func smartSuggestionsSection(sample: WindowMatchCandidate) -> some View {
-        VStack(alignment: .leading, spacing: 9) {
-            HStack(spacing: 6) {
-                Text("样本窗口：")
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.60))
-                Text("\(sample.appName) — \(sample.windowTitle)")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.90))
-                    .lineLimit(1)
-                if sample.isRemoteStreamWindow {
-                    Text("远程串流")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(Color.cyan)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 1)
-                        .background(Capsule().fill(Color.cyan.opacity(0.16)))
-                }
-            }
+        let existingTargets = store.appGroups.filter { grp in
+            !grp.windows.contains(where: { initialContext.seedWindowIDs.contains($0.id) })
+        }
 
-            // Quick 1-click move into any existing group
-            let existingTargets = store.appGroups.filter { grp in
-                !grp.windows.contains(where: { initialContext.seedWindowIDs.contains($0.id) })
-            }
+        return VStack(alignment: .leading, spacing: 9) {
+            sampleWindowHeaderRow(sample: sample)
+
             if !existingTargets.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        Text("直接归入已有分组：")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(.white.opacity(0.58))
-
-                        ForEach(existingTargets) { target in
-                            Button {
-                                quickMoveSeedsIntoExistingGroup(target.id)
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Image(systemName: target.isLogicalGroup ? "folder.fill" : "app.badge")
-                                        .font(.system(size: 10.5))
-                                    Text(target.appName)
-                                        .font(.system(size: 11.5, weight: .medium))
-                                    Text("(\(target.windows.count))")
-                                        .font(.system(size: 10.5))
-                                        .foregroundStyle(.white.opacity(0.55))
-                                }
-                                .foregroundStyle(.white.opacity(0.90))
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 4.5)
-                                .background(RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(0.09)))
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
+                quickJoinExistingGroupsStrip(targets: existingTargets)
             }
 
             Text("智能推导规则（点击一键套用，下方可继续修改条件或改写正则）：")
                 .font(.system(size: 11.5, weight: .semibold))
-                .foregroundStyle(.white.opacity(0.75))
+                .foregroundStyle(Color.white.opacity(0.75))
                 .padding(.top, 2)
 
             VStack(spacing: 6) {
                 ForEach(smartSuggestions) { suggestion in
-                    let isSelected = (selectedSuggestionID == suggestion.id)
-                    Button {
-                        applySuggestion(suggestion)
-                    } label: {
-                        HStack(spacing: 10) {
-                            Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                                .font(.system(size: 14))
-                                .foregroundStyle(isSelected ? Color.accentColor : .white.opacity(0.38))
-
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(suggestion.title)
-                                    .font(.system(size: 12.5, weight: .semibold))
-                                    .foregroundStyle(.white)
-                                Text(suggestion.subtitle)
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(.white.opacity(0.52))
-                            }
-
-                            Spacer()
-
-                            Text("当前命中 \(suggestion.matchedWindowIDs.count) 个")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(suggestion.matchedWindowIDs.count > 1 ? Color.green : .white.opacity(0.72))
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .background(
-                                    Capsule().fill(
-                                        suggestion.matchedWindowIDs.count > 1
-                                            ? Color.green.opacity(0.16)
-                                            : Color.white.opacity(0.08)
-                                    )
-                                )
-                        }
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 8)
-                        .background(
-                            RoundedRectangle(cornerRadius: 8)
-                                .fill(isSelected ? Color.accentColor.opacity(0.18) : Color.white.opacity(0.04))
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 8)
-                                .strokeBorder(isSelected ? Color.accentColor.opacity(0.70) : Color.white.opacity(0.07), lineWidth: 1)
-                        )
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
+                    smartSuggestionCardRow(suggestion)
                 }
             }
         }
@@ -548,6 +471,101 @@ private struct LogicalGroupEditorSheetView: View {
                         .strokeBorder(Color.white.opacity(0.08), lineWidth: 1)
                 )
         )
+    }
+
+    private func sampleWindowHeaderRow(sample: WindowMatchCandidate) -> some View {
+        HStack(spacing: 6) {
+            Text("样本窗口：")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(Color.white.opacity(0.60))
+            Text("\(sample.appName) — \(sample.windowTitle)")
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(Color.white.opacity(0.90))
+                .lineLimit(1)
+            if sample.isRemoteStreamWindow {
+                Text("远程串流")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(Color.cyan)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1)
+                    .background(Capsule().fill(Color.cyan.opacity(0.16)))
+            }
+        }
+    }
+
+    private func quickJoinExistingGroupsStrip(targets: [AppGroup]) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                Text("直接归入已有分组：")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Color.white.opacity(0.58))
+
+                ForEach(targets) { target in
+                    Button {
+                        quickMoveSeedsIntoExistingGroup(target.id)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: target.isLogicalGroup ? "folder.fill" : "app.badge")
+                                .font(.system(size: 10.5))
+                            Text(target.appName)
+                                .font(.system(size: 11.5, weight: .medium))
+                            Text("(\(target.windows.count))")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(Color.white.opacity(0.55))
+                        }
+                        .foregroundStyle(Color.white.opacity(0.90))
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4.5)
+                        .background(RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(0.09)))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    private func smartSuggestionCardRow(_ suggestion: SmartGroupSuggestion) -> some View {
+        let isSelected = (selectedSuggestionID == suggestion.id)
+        let hitCount = suggestion.matchedWindowIDs.count
+        let checkColor: Color = isSelected ? Color.accentColor : Color.white.opacity(0.38)
+        let badgeFg: Color = hitCount > 1 ? Color.green : Color.white.opacity(0.72)
+        let badgeBg: Color = hitCount > 1 ? Color.green.opacity(0.16) : Color.white.opacity(0.08)
+        let rowBg: Color = isSelected ? Color.accentColor.opacity(0.18) : Color.white.opacity(0.04)
+        let rowBorder: Color = isSelected ? Color.accentColor.opacity(0.70) : Color.white.opacity(0.07)
+
+        return Button {
+            applySuggestion(suggestion)
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 14))
+                    .foregroundStyle(checkColor)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(suggestion.title)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(Color.white)
+                    Text(suggestion.subtitle)
+                        .font(.system(size: 11))
+                        .foregroundStyle(Color.white.opacity(0.52))
+                }
+
+                Spacer()
+
+                Text("当前命中 \(hitCount) 个")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(badgeFg)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Capsule().fill(badgeBg))
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 8)
+            .background(RoundedRectangle(cornerRadius: 8).fill(rowBg))
+            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(rowBorder, lineWidth: 1))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     private func applySuggestion(_ suggestion: SmartGroupSuggestion) {
@@ -612,30 +630,7 @@ private struct LogicalGroupEditorSheetView: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         ForEach(LogicalGroupDefinition.presetIconSymbols, id: \.self) { sym in
-                            let isSelected = (draft.iconSymbol == sym)
-                            Button {
-                                draft.iconSymbol = sym
-                            } label: {
-                                HStack(spacing: 4) {
-                                    if sym == LogicalGroupDefinition.autoIconSymbol {
-                                        Image(systemName: "sparkles")
-                                            .font(.system(size: 11))
-                                        Text("自动图标")
-                                            .font(.system(size: 11.5, weight: .medium))
-                                    } else {
-                                        Image(systemName: sym)
-                                            .font(.system(size: 12.5, weight: .semibold))
-                                    }
-                                }
-                                .foregroundStyle(isSelected ? .white : .white.opacity(0.70))
-                                .padding(.horizontal, sym == LogicalGroupDefinition.autoIconSymbol ? 9 : 8)
-                                .frame(height: 28)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 6)
-                                        .fill(isSelected ? Color.accentColor : Color.white.opacity(0.07))
-                                )
-                            }
-                            .buttonStyle(.plain)
+                            iconPresetButton(symbol: sym)
                         }
                     }
                 }
@@ -650,6 +645,38 @@ private struct LogicalGroupEditorSheetView: View {
                         .strokeBorder(Color.white.opacity(0.08), lineWidth: 1)
                 )
         )
+    }
+
+    private func iconPresetButton(symbol sym: String) -> some View {
+        let isSelected = (draft.iconSymbol == sym)
+        let isAuto = (sym == LogicalGroupDefinition.autoIconSymbol)
+        let fgColor: Color = isSelected ? .white : Color.white.opacity(0.70)
+        let bgColor: Color = isSelected ? .accentColor : Color.white.opacity(0.07)
+        let hPadding: CGFloat = isAuto ? 9 : 8
+
+        return Button {
+            draft.iconSymbol = sym
+        } label: {
+            HStack(spacing: 4) {
+                if isAuto {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 11))
+                    Text("自动图标")
+                        .font(.system(size: 11.5, weight: .medium))
+                } else {
+                    Image(systemName: sym)
+                        .font(.system(size: 12.5, weight: .semibold))
+                }
+            }
+            .foregroundStyle(fgColor)
+            .padding(.horizontal, hPadding)
+            .frame(height: 28)
+            .background(
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(bgColor)
+            )
+        }
+        .buttonStyle(.plain)
     }
 
     // MARK: - Section 3: Rules / Regex or Free Manual Mode
@@ -722,95 +749,7 @@ private struct LogicalGroupEditorSheetView: View {
                 // Conditions list
                 VStack(spacing: 8) {
                     ForEach($draft.conditions) { $condition in
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack(spacing: 8) {
-                                Menu {
-                                    ForEach(LogicalGroupMatchField.allCases, id: \.self) { field in
-                                        Button(field.displayName) {
-                                            condition.field = field
-                                            selectedSuggestionID = nil
-                                        }
-                                    }
-                                } label: {
-                                    dropdownLabel(condition.field.displayName, width: 96)
-                                }
-                                .menuStyle(.borderlessButton)
-                                .fixedSize()
-
-                                Menu {
-                                    ForEach(LogicalGroupMatchOperator.allCases, id: \.self) { op in
-                                        Button(op.displayName) {
-                                            condition.op = op
-                                            selectedSuggestionID = nil
-                                        }
-                                    }
-                                } label: {
-                                    dropdownLabel(condition.op.displayName, width: 102)
-                                }
-                                .menuStyle(.borderlessButton)
-                                .fixedSize()
-
-                                TextField(condition.field.placeholder, text: $condition.pattern)
-                                    .textFieldStyle(.plain)
-                                    .font(.system(size: 12.5, design: condition.op == .regex ? .monospaced : .default))
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 6)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: 6)
-                                            .fill(Color.white.opacity(0.07))
-                                            .overlay(
-                                                RoundedRectangle(cornerRadius: 6)
-                                                    .strokeBorder(
-                                                        condition.regexValidationError != nil
-                                                            ? Color.red.opacity(0.75)
-                                                            : Color.white.opacity(0.12),
-                                                        lineWidth: 1
-                                                    )
-                                            )
-                                    )
-                                    .onChange(of: condition.pattern) { _, _ in
-                                        selectedSuggestionID = nil
-                                    }
-
-                                Button {
-                                    condition.caseSensitive.toggle()
-                                    selectedSuggestionID = nil
-                                } label: {
-                                    Text("Aa")
-                                        .font(.system(size: 11, weight: .bold, design: .monospaced))
-                                        .foregroundStyle(condition.caseSensitive ? .white : .white.opacity(0.45))
-                                        .frame(width: 28, height: 28)
-                                        .background(
-                                            RoundedRectangle(cornerRadius: 6)
-                                                .fill(condition.caseSensitive ? Color.accentColor.opacity(0.55) : Color.white.opacity(0.06))
-                                        )
-                                }
-                                .buttonStyle(.plain)
-                                .help(condition.caseSensitive ? "当前区分大小写（点击切换为忽略大小写）" : "当前忽略大小写（点击切换为区分大小写）")
-
-                                if draft.conditions.count > 1 {
-                                    Button {
-                                        let idToRemove = condition.id
-                                        draft.conditions.removeAll { $0.id == idToRemove }
-                                        selectedSuggestionID = nil
-                                    } label: {
-                                        Image(systemName: "minus.circle.fill")
-                                            .font(.system(size: 14))
-                                            .foregroundStyle(.white.opacity(0.45))
-                                    }
-                                    .buttonStyle(.plain)
-                                    .help("移除此条件")
-                                }
-                            }
-
-                            if let regexErr = condition.regexValidationError {
-                                Text("正则表达式语法有误：\(regexErr)")
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(Color.red.opacity(0.9))
-                                    .padding(.leading, 4)
-                            }
-                        }
+                        conditionEditorRow(condition: $condition)
                     }
                 }
 
@@ -936,6 +875,92 @@ private struct LogicalGroupEditorSheetView: View {
                         .strokeBorder(Color.white.opacity(0.07), lineWidth: 1)
                 )
         )
+    }
+
+    private func conditionEditorRow(condition: Binding<LogicalGroupCondition>) -> some View {
+        let val = condition.wrappedValue
+        let borderColor: Color = val.regexValidationError != nil ? Color.red.opacity(0.75) : Color.white.opacity(0.12)
+        let caseFg: Color = val.caseSensitive ? Color.white : Color.white.opacity(0.45)
+        let caseBg: Color = val.caseSensitive ? Color.accentColor.opacity(0.55) : Color.white.opacity(0.06)
+
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Menu {
+                    ForEach(LogicalGroupMatchField.allCases, id: \.self) { field in
+                        Button(field.displayName) {
+                            condition.wrappedValue.field = field
+                            selectedSuggestionID = nil
+                        }
+                    }
+                } label: {
+                    dropdownLabel(val.field.displayName, width: 96)
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+
+                Menu {
+                    ForEach(LogicalGroupMatchOperator.allCases, id: \.self) { op in
+                        Button(op.displayName) {
+                            condition.wrappedValue.op = op
+                            selectedSuggestionID = nil
+                        }
+                    }
+                } label: {
+                    dropdownLabel(val.op.displayName, width: 102)
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+
+                TextField(val.field.placeholder, text: condition.pattern)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12.5, design: val.op == .regex ? .monospaced : .default))
+                    .foregroundStyle(Color.white)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6)
+                            .fill(Color.white.opacity(0.07))
+                            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(borderColor, lineWidth: 1))
+                    )
+                    .onChange(of: val.pattern) { _, _ in
+                        selectedSuggestionID = nil
+                    }
+
+                Button {
+                    condition.wrappedValue.caseSensitive.toggle()
+                    selectedSuggestionID = nil
+                } label: {
+                    Text("Aa")
+                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                        .foregroundStyle(caseFg)
+                        .frame(width: 28, height: 28)
+                        .background(RoundedRectangle(cornerRadius: 6).fill(caseBg))
+                }
+                .buttonStyle(.plain)
+                .help(val.caseSensitive ? "当前区分大小写（点击切换为忽略大小写）" : "当前忽略大小写（点击切换为区分大小写）")
+
+                if draft.conditions.count > 1 {
+                    Button {
+                        let idToRemove = val.id
+                        draft.conditions.removeAll { $0.id == idToRemove }
+                        selectedSuggestionID = nil
+                    } label: {
+                        Image(systemName: "minus.circle.fill")
+                            .font(.system(size: 14))
+                            .foregroundStyle(Color.white.opacity(0.45))
+                    }
+                    .buttonStyle(.plain)
+                    .help("移除此条件")
+                }
+            }
+
+            if let regexErr = val.regexValidationError {
+                Text("正则表达式语法有误：\(regexErr)")
+                    .font(.system(size: 11))
+                    .foregroundStyle(Color.red.opacity(0.9))
+                    .padding(.leading, 4)
+            }
+        }
     }
 
     // MARK: - Helpers

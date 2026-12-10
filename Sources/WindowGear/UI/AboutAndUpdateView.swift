@@ -36,90 +36,7 @@ struct AboutAndUpdateView: View {
         let st = updater.status
 
         return VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 14) {
-                Image(nsImage: NSApp.applicationIconImage ?? NSWorkspace.shared.icon(for: .applicationBundle))
-                    .resizable()
-                    .interpolation(.high)
-                    .frame(width: 48, height: 48)
-                    .clipShape(RoundedRectangle(cornerRadius: 11))
-
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 8) {
-                        Text("WindowGear v\(st.currentVersion)")
-                            .font(.system(size: 16, weight: .bold))
-                            .foregroundStyle(.white)
-
-                        if st.state == .upToDate {
-                            Text("最新")
-                                .font(.system(size: 10.5, weight: .semibold))
-                                .foregroundStyle(Color.green)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2)
-                                .background(Capsule().fill(Color.green.opacity(0.16)))
-                        } else if st.hasAvailableUpdate {
-                            Text("有新版本 v\(st.latestVersion)")
-                                .font(.system(size: 10.5, weight: .semibold))
-                                .foregroundStyle(Color.cyan)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2)
-                                .background(Capsule().fill(Color.cyan.opacity(0.16)))
-                        }
-                    }
-
-                    Text(st.subtitleText)
-                        .font(.system(size: 12))
-                        .foregroundStyle(subtitleColor(for: st))
-                        .lineLimit(2)
-                }
-
-                Spacer()
-
-                HStack(spacing: 8) {
-                    Button {
-                        Task {
-                            _ = await updater.checkForUpdates(userInitiated: true)
-                        }
-                    } label: {
-                        HStack(spacing: 5) {
-                            if st.state == .checking {
-                                ProgressView()
-                                    .controlSize(.small)
-                                    .scaleEffect(0.75)
-                            } else {
-                                Image(systemName: "arrow.triangle.2.circlepath")
-                                    .font(.system(size: 11.5, weight: .semibold))
-                            }
-                            Text(st.state == .checking ? "检查中..." : "检查更新")
-                                .font(.system(size: 12, weight: .semibold))
-                        }
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 13)
-                        .padding(.vertical, 7)
-                        .background(
-                            RoundedRectangle(cornerRadius: 7)
-                                .fill(st.isActionRunning ? Color.white.opacity(0.16) : Color.accentColor)
-                        )
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(st.isActionRunning)
-
-                    Button {
-                        updater.openDataDirectory()
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "folder")
-                                .font(.system(size: 11.5))
-                            Text("打开数据目录")
-                                .font(.system(size: 12, weight: .medium))
-                        }
-                        .foregroundStyle(.white.opacity(0.86))
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 7)
-                        .background(RoundedRectangle(cornerRadius: 7).fill(Color.white.opacity(0.09)))
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
+            versionHeaderRow(status: st)
 
             Divider().overlay(Color.white.opacity(0.08))
 
@@ -127,10 +44,10 @@ struct AboutAndUpdateView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("启动后及后台定期自动检查新版本")
                         .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(Color.white)
                     Text("开启后将在启动 8 秒后及后台每 6 小时静默检查 GitHub Releases 最新正式版，下载更新包时自动校验 SHA-256 与代码签名。")
                         .font(.system(size: 11.5))
-                        .foregroundStyle(.white.opacity(0.55))
+                        .foregroundStyle(Color.white.opacity(0.55))
                 }
 
                 Spacer()
@@ -152,6 +69,92 @@ struct AboutAndUpdateView: View {
                         .strokeBorder(Color.white.opacity(0.09), lineWidth: 1)
                 )
         )
+    }
+
+    private func versionHeaderRow(status st: UpdateStatus) -> some View {
+        let checkBtnBg: Color = st.isActionRunning ? Color.white.opacity(0.16) : Color.accentColor
+
+        return HStack(spacing: 14) {
+            Image(nsImage: NSApp.applicationIconImage ?? NSWorkspace.shared.icon(for: .applicationBundle))
+                .resizable()
+                .interpolation(.high)
+                .frame(width: 48, height: 48)
+                .clipShape(RoundedRectangle(cornerRadius: 11))
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    Text("WindowGear v\(st.currentVersion)")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundStyle(Color.white)
+
+                    if st.state == .upToDate {
+                        Text("最新")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(Color.green)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Capsule().fill(Color.green.opacity(0.16)))
+                    } else if st.hasAvailableUpdate {
+                        Text("有新版本 v\(st.latestVersion)")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(Color.cyan)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Capsule().fill(Color.cyan.opacity(0.16)))
+                    }
+                }
+
+                Text(st.subtitleText)
+                    .font(.system(size: 12))
+                    .foregroundStyle(subtitleColor(for: st))
+                    .lineLimit(2)
+            }
+
+            Spacer()
+
+            HStack(spacing: 8) {
+                Button {
+                    Task {
+                        _ = await updater.checkForUpdates(userInitiated: true)
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        if st.state == .checking {
+                            ProgressView()
+                                .controlSize(.small)
+                                .scaleEffect(0.75)
+                        } else {
+                            Image(systemName: "arrow.triangle.2.circlepath")
+                                .font(.system(size: 11.5, weight: .semibold))
+                        }
+                        Text(st.state == .checking ? "检查中..." : "检查更新")
+                            .font(.system(size: 12, weight: .semibold))
+                    }
+                    .foregroundStyle(Color.white)
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 7)
+                    .background(RoundedRectangle(cornerRadius: 7).fill(checkBtnBg))
+                }
+                .buttonStyle(.plain)
+                .disabled(st.isActionRunning)
+
+                Button {
+                    updater.openDataDirectory()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "folder")
+                            .font(.system(size: 11.5))
+                        Text("打开数据目录")
+                            .font(.system(size: 12, weight: .medium))
+                    }
+                    .foregroundStyle(Color.white.opacity(0.86))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(RoundedRectangle(cornerRadius: 7).fill(Color.white.opacity(0.09)))
+                }
+                .buttonStyle(.plain)
+            }
+        }
     }
 
     private func subtitleColor(for st: UpdateStatus) -> Color {
