@@ -5,6 +5,15 @@ import SwiftUI
 @main
 enum WindowGearMain {
     static func main() {
+        if let flagIdx = CommandLine.arguments.firstIndex(of: "--generate-readme-screenshots"),
+           flagIdx + 1 < CommandLine.arguments.count {
+            let outputDir = CommandLine.arguments[flagIdx + 1]
+            MainActor.assumeIsolated {
+                ReadmeScreenshotGenerator.generateAll(outputDirectory: outputDir)
+            }
+            return
+        }
+
         let app = NSApplication.shared
         let delegate = WindowGearAppDelegate()
         app.delegate = delegate

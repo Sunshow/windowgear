@@ -302,6 +302,7 @@ private struct LogicalGroupsConfigFile: Codable, Sendable {
 @MainActor
 final class LogicalGroupStore: ObservableObject {
     @Published private(set) var groups: [LogicalGroupDefinition] = []
+    private let isInMemoryPreview: Bool
 
     private static var configFileURL: URL {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -312,7 +313,13 @@ final class LogicalGroupStore: ObservableObject {
     }
 
     init() {
+        self.isInMemoryPreview = false
         load()
+    }
+
+    init(previewGroups: [LogicalGroupDefinition]) {
+        self.isInMemoryPreview = true
+        self.groups = previewGroups
     }
 
     var hasAnyAutoCaptureGroups: Bool {
@@ -560,6 +567,7 @@ final class LogicalGroupStore: ObservableObject {
     }
 
     private func persist() {
+        guard !isInMemoryPreview else { return }
         let payload = LogicalGroupsConfigFile(groups: groups)
         guard let data = try? JSONEncoder().encode(payload) else { return }
         try? data.write(to: Self.configFileURL, options: .atomic)

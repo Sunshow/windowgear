@@ -53,15 +53,16 @@ struct SidebarView: View {
             ZStack {
                 WindowDragHandleView(store: store)
 
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
                     trafficLightButtons
-                        .padding(.leading, 12)
+                        .padding(.leading, 11)
 
                     if !store.isSidebarCollapsed {
                         Text("WindowGear")
-                            .font(.system(size: 12.5, weight: .semibold))
+                            .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(.white.opacity(0.88))
                             .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                             .allowsHitTesting(false)
 
                         Spacer(minLength: 2)

@@ -41,6 +41,8 @@ final class AutoCaptureRuleStore: ObservableObject {
         }
     }
 
+    private let isInMemoryPreview: Bool
+
     private static var configFileURL: URL {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
@@ -50,7 +52,15 @@ final class AutoCaptureRuleStore: ObservableObject {
     }
 
     init() {
+        self.isInMemoryPreview = false
         load()
+    }
+
+    init(previewRules: [AppAutoCaptureRule], alsoAutoCaptureNewWindowsWhileRunning: Bool = true) {
+        self.isInMemoryPreview = true
+        self.rules = previewRules
+        self.alsoAutoCaptureNewWindowsWhileRunning = alsoAutoCaptureNewWindowsWhileRunning
+        sortRules()
     }
 
     nonisolated static func makeRuleKey(bundleIdentifier: String?, appName: String) -> String {
@@ -209,6 +219,7 @@ final class AutoCaptureRuleStore: ObservableObject {
     }
 
     private func persist() {
+        guard !isInMemoryPreview else { return }
         let payload = AutoCaptureConfigFile(
             alsoAutoCaptureNewWindowsWhileRunning: alsoAutoCaptureNewWindowsWhileRunning,
             rules: rules

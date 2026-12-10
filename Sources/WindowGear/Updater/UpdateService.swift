@@ -231,6 +231,10 @@ final class UpdateService: ObservableObject {
         activeCheckTask = nil
     }
 
+    func applyPreviewStatus(_ preview: UpdateStatus) {
+        self.status = preview
+    }
+
     @discardableResult
     func checkForUpdates(userInitiated: Bool = true) async -> UpdateStatus {
         switch status.state {

@@ -7,7 +7,7 @@ ICON_ICNS := Resources/AppIcon.icns
 CODESIGN_IDENTITY ?=
 NOTARY_PROFILE ?=
 
-.PHONY: all build app release run install dmg dmg-all dmg-universal test icon reset-tcc clean
+.PHONY: all build app release run install dmg dmg-all dmg-universal test icon screenshots reset-tcc clean
 
 all: app
 
@@ -53,6 +53,10 @@ icon:
 	@mkdir -p .build
 	@swiftc scripts/generate_icns.swift -o .build/generate_icns
 	@.build/generate_icns Resources/AppIcon-Master.jpg Resources/AppIcon.icns Resources/AppIcon-1024.png 0.055
+
+screenshots:
+	@swift build -c debug
+	@"$$(swift build -c debug --show-bin-path)/$(APP_NAME)" --generate-readme-screenshots docs/images
 
 reset-tcc:
 	@tccutil reset Accessibility com.sunshow.windowgear

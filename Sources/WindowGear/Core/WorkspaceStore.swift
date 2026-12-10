@@ -74,8 +74,8 @@ final class WorkspaceStore: ObservableObject {
     @Published private(set) var isScanningWindows: Bool = false
     @Published var statusMessage: String?
 
-    let autoCaptureStore = AutoCaptureRuleStore()
-    let logicalGroupStore = LogicalGroupStore()
+    let autoCaptureStore: AutoCaptureRuleStore
+    let logicalGroupStore: LogicalGroupStore
     private(set) var updateService: UpdateService!
     weak var containerController: ContainerWindowControlling?
 
@@ -111,6 +111,8 @@ final class WorkspaceStore: ObservableObject {
 
     init() {
         self.isAccessibilityTrusted = AccessibilityBridge.isTrusted(prompt: false)
+        self.autoCaptureStore = AutoCaptureRuleStore()
+        self.logicalGroupStore = LogicalGroupStore()
         // Forward nested ObservableObject changes so SwiftUI views observing `store` refresh when rules mutate
         self.autoCaptureCancellable = autoCaptureStore.objectWillChange.sink { [weak self] _ in
             self?.objectWillChange.send()
@@ -134,6 +136,48 @@ final class WorkspaceStore: ObservableObject {
         setupWorkspaceObservers()
         setupGlobalMouseMonitor()
         startTimers()
+    }
+
+    /// Hermetic in-memory initializer for generating sanitized documentation screenshots with zero access
+    /// to live local windows, Accessibility APIs, timers, or user configuration files on disk.
+    init(
+        previewAppGroups: [AppGroup],
+        previewDiscoveredSections: [DiscoveredAppSection],
+        previewLogicalGroups: [LogicalGroupDefinition],
+        previewAutoCaptureRules: [AppAutoCaptureRule],
+        selectedAppGroupID: String?,
+        activeWindowID: CGWindowID?,
+        isWindowPickerPresented: Bool,
+        overlayTab: ViewportOverlayTab,
+        editorContext: LogicalGroupEditorContext? = nil,
+        statusMessage: String? = nil,
+        previewUpdateStatus: UpdateStatus? = nil
+    ) {
+        self.isAccessibilityTrusted = true
+        self.autoCaptureStore = AutoCaptureRuleStore(previewRules: previewAutoCaptureRules)
+        self.logicalGroupStore = LogicalGroupStore(previewGroups: previewLogicalGroups)
+        self.appGroups = previewAppGroups
+        self.discoveredSections = previewDiscoveredSections
+        self.selectedAppGroupID = selectedAppGroupID
+        self.activeWindowID = activeWindowID
+        self.isWindowPickerPresented = isWindowPickerPresented
+        self.overlayTab = overlayTab
+        self.activeLogicalGroupEditor = editorContext
+        self.statusMessage = statusMessage
+
+        let tempDefaults = UserDefaults(suiteName: "com.sunshow.windowgear.preview.\(UUID().uuidString)") ?? .standard
+        let updater = UpdateService(
+            dataDirectoryURL: FileManager.default.temporaryDirectory.appendingPathComponent("windowgear-preview"),
+            currentVersion: "0.1.0",
+            userDefaults: tempDefaults,
+            initialDelay: 0,
+            periodicInterval: 0,
+            triggerQuit: {}
+        )
+        if let previewUpdateStatus {
+            updater.applyPreviewStatus(previewUpdateStatus)
+        }
+        self.updateService = updater
     }
 
     // MARK: - Computed Properties
