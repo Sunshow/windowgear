@@ -12,14 +12,14 @@ macOS 原生多窗口聚合工作台——将分散在桌面的多个第三方�
 
 前往 [GitHub Releases](https://github.com/Sunshow/windowgear/releases) 下载对应芯片架构的安装包：
 
-- **Apple Silicon (M1 / M2 / M3 / M4)**：`WindowGear_<version>_darwin_arm64.dmg`
+- **Apple Silicon**：`WindowGear_<version>_darwin_arm64.dmg`
 - **Intel Mac**：`WindowGear_<version>_darwin_x64.dmg`
 
 双击打开 `.dmg`，将 **WindowGear.app** 拖入 **Applications** 目录即可启动。
 
 ### 方式二：从源码编译安装
 
-环境要求：macOS 14.0+（Sonoma 及以上），Xcode 16+ / Swift 5.10+。
+环境要求：macOS 14.0+，Xcode 16+ / Swift 5.10+。
 
 ```bash
 git clone https://github.com/Sunshow/windowgear.git
