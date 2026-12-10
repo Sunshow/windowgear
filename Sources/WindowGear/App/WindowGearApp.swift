@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 @main
@@ -18,6 +19,9 @@ final class WindowGearAppDelegate: NSObject, NSApplicationDelegate {
     private var windowController: ContainerWindowController!
     private var hotKeyManager: GlobalHotKeyManager?
     private var statusItem: NSStatusItem?
+    private var appMenuUpdateItem: NSMenuItem?
+    private var statusMenuUpdateItem: NSMenuItem?
+    private var updateMenuCancellable: AnyCancellable?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         if let iconURL = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
@@ -30,6 +34,7 @@ final class WindowGearAppDelegate: NSObject, NSApplicationDelegate {
 
         setupMainMenu()
         setupStatusBarItem()
+        setupUpdateMenuBinding()
         setupGlobalHotKeys()
 
         windowController.showWindow(nil)
@@ -48,7 +53,19 @@ final class WindowGearAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        store?.updateService?.stop()
         store?.releaseAllWindows(synchronously: true)
+    }
+
+    private func setupUpdateMenuBinding() {
+        updateMenuCancellable = store.updateService.$status
+            .receive(on: RunLoop.main)
+            .sink { [weak self] status in
+                guard let self else { return }
+                let label = status.menuItemTitle
+                self.appMenuUpdateItem?.title = label
+                self.statusMenuUpdateItem?.title = label
+            }
     }
 
     // MARK: - Global Hotkeys
@@ -83,6 +100,9 @@ final class WindowGearAppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(withTitle: "添加窗口...", action: #selector(menuOpenWindowPicker), keyEquivalent: "")
         menu.addItem(withTitle: "逻辑分组管理...", action: #selector(menuOpenLogicalGroups), keyEquivalent: "")
         menu.addItem(withTitle: "自动收入规则设置...", action: #selector(menuOpenAutoCaptureRules), keyEquivalent: "")
+        let statusUpdItem = NSMenuItem(title: "检查更新...", action: #selector(menuCheckForUpdates), keyEquivalent: "")
+        menu.addItem(statusUpdItem)
+        statusMenuUpdateItem = statusUpdItem
         menu.addItem(NSMenuItem.separator())
 
         let captureItem = NSMenuItem(
@@ -120,7 +140,15 @@ final class WindowGearAppDelegate: NSObject, NSApplicationDelegate {
         let appMenuItem = NSMenuItem()
         mainMenu.addItem(appMenuItem)
         let appMenu = NSMenu()
-        appMenu.addItem(withTitle: "关于 WindowGear", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        let aboutItem = NSMenuItem(title: "关于 WindowGear", action: #selector(menuOpenAboutPanel), keyEquivalent: "")
+        aboutItem.target = self
+        appMenu.addItem(aboutItem)
+
+        let checkUpdItem = NSMenuItem(title: "检查更新...", action: #selector(menuCheckForUpdates), keyEquivalent: "")
+        checkUpdItem.target = self
+        appMenu.addItem(checkUpdItem)
+        appMenuUpdateItem = checkUpdItem
+
         appMenu.addItem(NSMenuItem.separator())
         let releaseAndQuit = NSMenuItem(title: "释放全部窗口并退出", action: #selector(menuQuit), keyEquivalent: "q")
         releaseAndQuit.target = self
@@ -209,6 +237,16 @@ final class WindowGearAppDelegate: NSObject, NSApplicationDelegate {
     @objc private func menuOpenAutoCaptureRules() {
         windowController.ensureContainerVisible()
         store.openAutoCaptureRulesManager()
+    }
+
+    @objc private func menuOpenAboutPanel() {
+        windowController.ensureContainerVisible()
+        store.openAboutAndUpdatePanel(triggerCheck: false)
+    }
+
+    @objc private func menuCheckForUpdates() {
+        windowController.ensureContainerVisible()
+        store.openAboutAndUpdatePanel(triggerCheck: !store.updateService.status.hasAvailableUpdate)
     }
 
     @objc private func menuCaptureFocused() {

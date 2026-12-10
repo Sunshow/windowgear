@@ -33,6 +33,7 @@ enum ViewportOverlayTab: String, CaseIterable {
     case windowPicker = "可收入窗口"
     case logicalGroups = "逻辑分组"
     case autoCaptureRules = "自动收入规则"
+    case aboutAndUpdate = "关于与更新"
 }
 
 struct LogicalGroupEditorContext: Equatable {
@@ -75,6 +76,7 @@ final class WorkspaceStore: ObservableObject {
 
     let autoCaptureStore = AutoCaptureRuleStore()
     let logicalGroupStore = LogicalGroupStore()
+    private(set) var updateService: UpdateService!
     weak var containerController: ContainerWindowControlling?
 
     let selfPID: pid_t = ProcessInfo.processInfo.processIdentifier
@@ -90,6 +92,7 @@ final class WorkspaceStore: ObservableObject {
     private var hasPerformedStartupAutoCapture: Bool = false
     private var autoCaptureCancellable: AnyCancellable?
     private var logicalGroupCancellable: AnyCancellable?
+    private var updateServiceCancellable: AnyCancellable?
 
     private let frameSyncCoalescer = WindowFrameSyncCoalescer()
     private let axMutationQueue = DispatchQueue(label: "com.sunshow.windowgear.ax-mutation", qos: .userInteractive)
@@ -113,6 +116,17 @@ final class WorkspaceStore: ObservableObject {
             self?.objectWillChange.send()
         }
         self.logicalGroupCancellable = logicalGroupStore.objectWillChange.sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }
+        let updater = UpdateService { [weak self] in
+            self?.releaseAllWindows(synchronously: true)
+            NSApp.terminate(nil)
+        }
+        updater.onNotice = { [weak self] msg in
+            self?.showStatus(msg)
+        }
+        self.updateService = updater
+        self.updateServiceCancellable = updater.objectWillChange.sink { [weak self] _ in
             self?.objectWillChange.send()
         }
         rebuildAppGroupsPreservingOrder()
@@ -181,6 +195,7 @@ final class WorkspaceStore: ObservableObject {
     // MARK: - Startup & Permissions
 
     func performStartupChecks() {
+        updateService.startBackgroundChecks()
         let trusted = AccessibilityBridge.isTrusted(prompt: true)
         isAccessibilityTrusted = trusted
         if trusted {
@@ -297,6 +312,18 @@ final class WorkspaceStore: ObservableObject {
         isWindowPickerPresented = true
         containerController?.bringContainerToFront(activateApp: true)
         refreshDiscoveredWindows()
+    }
+
+    func openAboutAndUpdatePanel(triggerCheck: Bool = false) {
+        activeLogicalGroupEditor = nil
+        overlayTab = .aboutAndUpdate
+        isWindowPickerPresented = true
+        containerController?.bringContainerToFront(activateApp: true)
+        if triggerCheck && !updateService.status.isActionRunning {
+            Task { [weak self] in
+                _ = await self?.updateService.checkForUpdates(userInitiated: true)
+            }
+        }
     }
 
     func closeWindowPicker() {

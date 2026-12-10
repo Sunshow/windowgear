@@ -502,23 +502,69 @@ struct SidebarView: View {
                 .help("将所有纳管窗口恢复到原有位置")
             }
 
-            if !store.isSidebarCollapsed {
+            if store.updateService.status.hasAvailableUpdate {
                 HStack(spacing: 5) {
-                    Circle()
-                        .fill(store.isAccessibilityTrusted ? Color.green : Color.orange)
-                        .frame(width: 6.5, height: 6.5)
-                    Text(store.isAccessibilityTrusted ? "辅助功能已就绪 · ⌃⌥⌘G" : "点击授权辅助功能")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.white.opacity(0.50))
-                        .lineLimit(1)
-                    Spacer(minLength: 0)
-                }
-                .padding(.top, 2)
-                .onTapGesture {
-                    if !store.isAccessibilityTrusted {
-                        store.requestAccessibilityPermission()
+                    Image(systemName: "arrow.down.circle.fill")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(Color.cyan)
+                    if !store.isSidebarCollapsed {
+                        Text("发现 v\(store.updateService.status.latestVersion) · 点击更新")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(Color.cyan)
+                            .lineLimit(1)
                     }
                 }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 5.5)
+                .background(
+                    RoundedRectangle(cornerRadius: 7)
+                        .fill(Color.cyan.opacity(0.14))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 7)
+                                .strokeBorder(Color.cyan.opacity(0.35), lineWidth: 1)
+                        )
+                )
+                .overlay(
+                    FirstMouseClickSurface {
+                        store.openAboutAndUpdatePanel(triggerCheck: false)
+                    }
+                )
+                .help("发现新版本 v\(store.updateService.status.latestVersion)，点击查看更新日志并一键升级")
+            }
+
+            if !store.isSidebarCollapsed {
+                HStack(spacing: 5) {
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(store.isAccessibilityTrusted ? Color.green : Color.orange)
+                            .frame(width: 6.5, height: 6.5)
+                        Text(store.isAccessibilityTrusted ? "辅助功能已就绪" : "点击授权辅助功能")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.white.opacity(0.50))
+                            .lineLimit(1)
+                    }
+                    .onTapGesture {
+                        if !store.isAccessibilityTrusted {
+                            store.requestAccessibilityPermission()
+                        }
+                    }
+
+                    Spacer(minLength: 4)
+
+                    Text("v\(store.updateService.status.currentVersion)")
+                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                        .foregroundStyle(.white.opacity(0.45))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(RoundedRectangle(cornerRadius: 4).fill(Color.white.opacity(0.05)))
+                        .overlay(
+                            FirstMouseClickSurface {
+                                store.openAboutAndUpdatePanel(triggerCheck: false)
+                            }
+                        )
+                        .help("关于 WindowGear 与检查更新")
+                }
+                .padding(.top, 2)
             }
         }
         .padding(10)

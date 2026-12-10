@@ -32,7 +32,7 @@ struct ViewportOverlayView: View {
         ZStack {
             Color(nsColor: NSColor(calibratedRed: 0.09, green: 0.10, blue: 0.12, alpha: 0.98))
 
-            if !store.isAccessibilityTrusted {
+            if !store.isAccessibilityTrusted && store.overlayTab != .aboutAndUpdate {
                 permissionOnboardingCard
             } else {
                 mainOverlayPanel
@@ -111,6 +111,11 @@ struct ViewportOverlayView: View {
                         icon: "bolt.badge.automatic",
                         badge: store.autoCaptureStore.rules.isEmpty ? nil : "\(store.autoCaptureStore.rules.count)"
                     )
+                    tabSwitchPill(
+                        .aboutAndUpdate,
+                        icon: store.updateService.status.hasAvailableUpdate ? "arrow.down.circle.fill" : "info.circle",
+                        badge: store.updateService.status.hasAvailableUpdate ? "NEW" : nil
+                    )
                 }
                 .padding(4)
                 .background(RoundedRectangle(cornerRadius: 9).fill(Color.white.opacity(0.06)))
@@ -159,6 +164,8 @@ struct ViewportOverlayView: View {
                 LogicalGroupsManagerView(store: store)
             case .autoCaptureRules:
                 autoCaptureRulesBody
+            case .aboutAndUpdate:
+                AboutAndUpdateView(store: store)
             }
         }
         .padding(24)

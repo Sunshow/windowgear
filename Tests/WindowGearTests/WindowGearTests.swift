@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import XCTest
 @testable import WindowGear
@@ -265,4 +266,231 @@ final class WindowGearTests: XCTestCase {
         XCTAssertNotNil(sellerPreset)
         XCTAssertEqual(Set(sellerPreset?.matchedWindowIDs ?? []), Set([5093, 4100]))
     }
+
+    // MARK: - Auto-Updater Tests
+
+    func testSemverComparisonAndIsNewerVersion() {
+        let cases: [(String, String, Bool)] = [
+            ("0.1.0", "0.1.1", true),
+            ("v0.1.1", "v0.2.0", true),
+            ("0.1.2-rc.1", "0.1.2", true),
+            ("0.1.2-dev", "0.1.2-rc.1", true),
+            ("0.1.2", "0.1.2", false),
+            ("0.2.0", "0.1.9", false),
+            ("0.2.0", "0.2.0-rc.1", false),
+            ("1.9.0", "1.10.0", true),
+            ("invalid", "0.2.0", false),
+            ("0.1.1", "invalid", false)
+        ]
+        for (cur, cand, expectedNewer) in cases {
+            XCTAssertEqual(
+                Semver.isNewerVersion(current: cur, candidate: cand),
+                expectedNewer,
+                "Expected isNewerVersion(\(cur), \(cand)) == \(expectedNewer)"
+            )
+        }
+    }
+
+    func testSelectReleaseAssetChecksumsAndBundlePathHelpers() {
+        let assets = [
+            ReleaseAsset(name: "WindowGear_0.2.0_darwin_arm64.dmg", browserDownloadURL: "https://example.com/arm64.dmg", size: 1024),
+            ReleaseAsset(name: "WindowGear_0.2.0_darwin_x64.dmg", browserDownloadURL: "https://example.com/x64.dmg", size: 2048),
+            ReleaseAsset(name: "checksums.txt", browserDownloadURL: "https://example.com/checksums.txt", size: 128)
+        ]
+
+        let armSel = ReleaseClient.selectReleaseAsset(assets: assets, arch: "arm64")
+        XCTAssertEqual(armSel?.asset.name, "WindowGear_0.2.0_darwin_arm64.dmg")
+        XCTAssertEqual(armSel?.checksumsURL, "https://example.com/checksums.txt")
+
+        let x64Sel = ReleaseClient.selectReleaseAsset(assets: assets, arch: "x86_64")
+        XCTAssertEqual(x64Sel?.asset.name, "WindowGear_0.2.0_darwin_x64.dmg")
+
+        let hashA = String(repeating: "a", count: 64)
+        let hashB = String(repeating: "b", count: 64)
+        let checksumsRaw = """
+        # SHA-256 manifest
+        \(hashA)  WindowGear_0.2.0_darwin_arm64.dmg
+        \(hashB) *dist/WindowGear_0.2.0_darwin_x64.dmg
+        """
+        let parsed = ReleaseClient.parseChecksumsTxt(checksumsRaw)
+        XCTAssertEqual(parsed["WindowGear_0.2.0_darwin_arm64.dmg"], hashA)
+        XCTAssertEqual(parsed["WindowGear_0.2.0_darwin_x64.dmg"], hashB)
+
+        XCTAssertEqual(
+            MacAppInstaller.resolveMacAppBundle(fromExecutablePath: "/Applications/WindowGear.app/Contents/MacOS/WindowGear"),
+            "/Applications/WindowGear.app"
+        )
+        XCTAssertNil(MacAppInstaller.resolveMacAppBundle(fromExecutablePath: "/usr/local/bin/WindowGear"))
+
+        XCTAssertNoThrow(try ReleaseClient.validateAllowedRemoteURL("https://api.github.com/repos/Sunshow/windowgear/releases/latest"))
+        XCTAssertNoThrow(try ReleaseClient.validateAllowedRemoteURL("http://127.0.0.1:8080/latest"))
+        XCTAssertThrowsError(try ReleaseClient.validateAllowedRemoteURL("http://evil.example.com/update.dmg"))
+    }
+
+    @MainActor
+    func testUpdateServiceEndToEndCheckDownloadVerifyAndChecksumRejection() async throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("windowgear-updater-test-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let fakeDMGPayload = Data("FAKE-DMG-BINARY-CONTENT-FOR-SHA256-TEST".utf8)
+        let validSHA256 = SHA256.hash(data: fakeDMGPayload).map { String(format: "%02x", $0) }.joined()
+
+        let releaseJSON = """
+        {
+          "tag_name": "v0.2.0",
+          "name": "WindowGear v0.2.0",
+          "body": "- 新增自动升级与逻辑分组",
+          "html_url": "https://github.com/Sunshow/windowgear/releases/tag/v0.2.0",
+          "draft": false,
+          "prerelease": false,
+          "published_at": "2026-12-10T05:00:00Z",
+          "assets": [
+            {
+              "name": "WindowGear_0.2.0_darwin_arm64.dmg",
+              "browser_download_url": "https://mock.windowgear.test/WindowGear_0.2.0_darwin_arm64.dmg",
+              "size": \(fakeDMGPayload.count)
+            },
+            {
+              "name": "checksums.txt",
+              "browser_download_url": "https://mock.windowgear.test/checksums.txt",
+              "size": 96
+            }
+          ]
+        }
+        """.data(using: .utf8)!
+
+        MockUpdateURLProtocol.routes = [
+            "https://mock.windowgear.test/releases/latest": (200, releaseJSON),
+            "https://mock.windowgear.test/checksums.txt": (200, Data("\(validSHA256)  WindowGear_0.2.0_darwin_arm64.dmg\n".utf8)),
+            "https://mock.windowgear.test/WindowGear_0.2.0_darwin_arm64.dmg": (200, fakeDMGPayload)
+        ]
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockUpdateURLProtocol.self]
+        let mockSession = URLSession(configuration: config)
+
+        let mockInstaller = MockUpdateInstaller(canAutoInstall: true)
+        var didTriggerQuit = false
+        let suiteName = "com.sunshow.windowgear.tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let service = UpdateService(
+            dataDirectoryURL: tempDir,
+            apiURL: "https://mock.windowgear.test/releases/latest",
+            currentVersion: "0.1.0",
+            targetArch: "arm64",
+            session: mockSession,
+            installer: mockInstaller,
+            userDefaults: defaults,
+            initialDelay: 0,
+            periodicInterval: 0,
+            triggerQuit: {
+                didTriggerQuit = true
+            }
+        )
+
+        let checked = await service.checkForUpdates(userInitiated: true)
+        XCTAssertEqual(checked.state, .available)
+        XCTAssertEqual(checked.latestVersion, "0.2.0")
+        XCTAssertEqual(checked.assetName, "WindowGear_0.2.0_darwin_arm64.dmg")
+        XCTAssertTrue(checked.canAutoInstall)
+
+        service.startDownloadAndInstall()
+        for _ in 0..<40 {
+            if didTriggerQuit { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertTrue(didTriggerQuit)
+        XCTAssertEqual(mockInstaller.installedPackageName, "WindowGear_0.2.0_darwin_arm64.dmg")
+
+        // Now corrupt the expected checksum and verify installation is rejected before running installer
+        let badSHA = String(repeating: "f", count: 64)
+        MockUpdateURLProtocol.routes["https://mock.windowgear.test/checksums.txt"] = (
+            200,
+            Data("\(badSHA)  WindowGear_0.2.0_darwin_arm64.dmg\n".utf8)
+        )
+        let badInstaller = MockUpdateInstaller(canAutoInstall: true)
+        var badQuitCalled = false
+        let serviceBad = UpdateService(
+            dataDirectoryURL: tempDir,
+            apiURL: "https://mock.windowgear.test/releases/latest",
+            currentVersion: "0.1.0",
+            targetArch: "arm64",
+            session: mockSession,
+            installer: badInstaller,
+            userDefaults: defaults,
+            initialDelay: 0,
+            periodicInterval: 0,
+            triggerQuit: {
+                badQuitCalled = true
+            }
+        )
+        _ = await serviceBad.checkForUpdates(userInitiated: true)
+        serviceBad.startDownloadAndInstall()
+        for _ in 0..<40 {
+            if serviceBad.status.state == .error { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(serviceBad.status.state, .error)
+        XCTAssertTrue(serviceBad.status.lastError.contains("SHA-256"))
+        XCTAssertFalse(badQuitCalled)
+        XCTAssertNil(badInstaller.installedPackageName)
+    }
+}
+
+private final class MockUpdateInstaller: UpdateInstalling, @unchecked Sendable {
+    let canAutoInstall: Bool
+    let appBundlePath: String? = "/Applications/WindowGear.app"
+    private(set) var installedPackageName: String?
+
+    init(canAutoInstall: Bool) {
+        self.canAutoInstall = canAutoInstall
+    }
+
+    func cleanStaleArtifacts(updatesDir: URL) {}
+
+    func installAndRestart(
+        packageURL: URL,
+        updatesDir: URL,
+        triggerQuit: @escaping @MainActor @Sendable () -> Void
+    ) async throws {
+        XCTAssertTrue(FileManager.default.fileExists(atPath: packageURL.path))
+        installedPackageName = packageURL.lastPathComponent
+        await MainActor.run {
+            triggerQuit()
+        }
+    }
+}
+
+private final class MockUpdateURLProtocol: URLProtocol {
+    nonisolated(unsafe) static var routes: [String: (Int, Data)] = [:]
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        true
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest {
+        request
+    }
+
+    override func startLoading() {
+        guard let url = request.url,
+              let (statusCode, payload) = Self.routes[url.absoluteString],
+              let resp = HTTPURLResponse(
+                  url: url,
+                  statusCode: statusCode,
+                  httpVersion: "HTTP/1.1",
+                  headerFields: ["Content-Length": "\(payload.count)"]
+              ) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.fileDoesNotExist))
+            return
+        }
+        client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: payload)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
 }
