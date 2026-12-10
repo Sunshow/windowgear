@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CONFIG="${1:-debug}"
-RAW_VERSION="${2:-0.1.0}"
+RAW_VERSION="${2:-0.2.0}"
 VERSION="${RAW_VERSION#v}"
 APP_NAME="WindowGear"
 APP_BUNDLE="${APP_BUNDLE_OUT:-${ROOT_DIR}/build/${APP_NAME}.app}"

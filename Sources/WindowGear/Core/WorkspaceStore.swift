@@ -168,7 +168,7 @@ final class WorkspaceStore: ObservableObject {
         let tempDefaults = UserDefaults(suiteName: "com.sunshow.windowgear.preview.\(UUID().uuidString)") ?? .standard
         let updater = UpdateService(
             dataDirectoryURL: FileManager.default.temporaryDirectory.appendingPathComponent("windowgear-preview"),
-            currentVersion: "0.1.0",
+            currentVersion: "0.2.0",
             userDefaults: tempDefaults,
             initialDelay: 0,
             periodicInterval: 0,
