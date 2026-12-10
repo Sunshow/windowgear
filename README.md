@@ -40,12 +40,41 @@ make build
 # 编译并启动 WindowGear.app
 make run
 
+# 编译 Release 版本并安装到 /Applications/WindowGear.app
+make install
+
+# 运行单元测试
+make test
+
+# 打包当前机器架构的 macOS DMG 安装镜像（输出至 build/bin/）
+make dmg VERSION=0.1.0
+
+# 同时交叉构建 macOS arm64 + x64 两个架构的 DMG 与 checksums.txt
+make dmg-all VERSION=0.1.0
+
 # 从保留的高清原图 Resources/AppIcon-Master.jpg 重新生成 AppIcon.icns
 make icon
 
 # 若切换签名证书导致辅助功能授权缓存失效，重置本应用 TCC 记录
 make reset-tcc
 ```
+
+## GitHub Actions 签名公证与自动发版
+
+仓库已配置 [.github/workflows/release.yml](.github/workflows/release.yml)（与 `ClipGear` 保持一致的签名公证体系）：
+
+1. **支持两类触发方式**：
+   - **手动触发构建（`workflow_dispatch`）**：在 GitHub **Actions → Release → Run workflow** 中填写版本号即可产出 `arm64` 与 `x64` 双架构 `.dmg` 构件包及 `checksums.txt`。
+   - **推送 `v*` 标签自动发布 GitHub Release**：
+     ```bash
+     git tag v0.1.0
+     git push origin v0.1.0
+     ```
+2. **签名与 Apple 公证（Repository / Organization Secrets）**：
+   - `MACOS_CERT_P12`：Base64 编码的 `Developer ID Application` `.p12` 证书（未配置时自动回退至 `ad-hoc` 签名构建）
+   - `MACOS_CERT_PASSWORD`：`.p12` 证书导出密码
+   - `MACOS_SIGN_IDENTITY`（可选）：显式指定签名身份名称，留空时自动识别导入证书中的 `Developer ID Application: ...`
+   - `APPLE_ID` / `APPLE_TEAM_ID` / `APPLE_APP_PASSWORD`：配置后自动通过 `xcrun notarytool` 提交 Apple 公证并执行 `stapler staple` 票据装订
 
 ## 目录结构
 

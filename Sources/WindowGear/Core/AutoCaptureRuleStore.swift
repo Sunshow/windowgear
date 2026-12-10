@@ -51,7 +51,7 @@ final class AutoCaptureRuleStore: ObservableObject {
         load()
     }
 
-    static func makeRuleKey(bundleIdentifier: String?, appName: String) -> String {
+    nonisolated static func makeRuleKey(bundleIdentifier: String?, appName: String) -> String {
         if let bundleID = bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
            !bundleID.isEmpty {
             return bundleID

@@ -26,9 +26,13 @@
     <string>14.0</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSSupportsAutomaticGraphicsSwitching</key>
+    <true/>
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
     <key>NSAccessibilityUsageDescription</key>
     <string>WindowGear 需要辅助功能权限来读取窗口列表、同步容器内窗口位置尺寸并在退出时恢复窗口原位。</string>
+    <key>NSHumanReadableCopyright</key>
+    <string>Copyright © 2026 Sunshow. All rights reserved.</string>
 </dict>
 </plist>

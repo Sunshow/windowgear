@@ -19,6 +19,11 @@ let package = Package(
                 .linkedFramework("ApplicationServices"),
                 .linkedFramework("Carbon")
             ]
+        ),
+        .testTarget(
+            name: "WindowGearTests",
+            dependencies: ["WindowGear"],
+            path: "Tests/WindowGearTests"
         )
     ]
 )

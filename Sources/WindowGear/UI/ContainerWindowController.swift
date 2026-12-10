@@ -195,6 +195,7 @@ private final class ResizeBorderOverlayView: NSView {
     }
 
     private func cursor(for edges: EdgeMask) -> NSCursor {
+        #if compiler(>=6.0)
         if #available(macOS 15.0, *) {
             if edges == [.left, .top] {
                 return NSCursor.frameResize(position: .topLeft, directions: .all)
@@ -214,6 +215,7 @@ private final class ResizeBorderOverlayView: NSView {
                 return NSCursor.frameResize(position: .bottom, directions: .all)
             }
         }
+        #endif
         if edges.contains(.left) || edges.contains(.right) {
             return .resizeLeftRight
         }

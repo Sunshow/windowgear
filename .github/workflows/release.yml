@@ -1,0 +1,156 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '手动构建版本号（例如 0.1.0-rc.1）'
+        required: false
+        default: '0.1.0-dev'
+
+permissions:
+  contents: write
+
+jobs:
+  release-macos:
+    name: Build macOS DMG (arm64 + x64)
+    runs-on: macos-15
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Verify Xcode & Swift toolchain
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: Resolve release version
+        id: meta
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            RAW_VER="${{ inputs.version }}"
+          else
+            RAW_VER="${GITHUB_REF_NAME}"
+          fi
+          CLEAN_VER="${RAW_VER#v}"
+          echo "version=${CLEAN_VER}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release version: ${CLEAN_VER}"
+
+      - name: Run unit tests
+        run: make test VERSION="${{ steps.meta.outputs.version }}"
+
+      - name: Import macOS signing certificate (if configured)
+        id: codesign
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+        run: |
+          if [[ -z "${MACOS_CERT_P12}" ]]; then
+            echo "MACOS_CERT_P12 secret not set; falling back to ad-hoc signing."
+            echo "CODESIGN_IDENTITY=-" >> "${GITHUB_ENV}"
+            exit 0
+          fi
+
+          KEYCHAIN_PATH="${RUNNER_TEMP}/windowgear-signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(openssl rand -hex 24)"
+          CERT_PATH="${RUNNER_TEMP}/certificate.p12"
+
+          echo "${MACOS_CERT_P12}" | base64 --decode > "${CERT_PATH}"
+
+          security create-keychain -p "${KEYCHAIN_PASSWORD}" "${KEYCHAIN_PATH}"
+          security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
+          security unlock-keychain -p "${KEYCHAIN_PASSWORD}" "${KEYCHAIN_PATH}"
+
+          # 预导入 Apple Developer ID G2 中间根证书，防止全新 Runner 缺失证书链导致 identity 无法识别
+          if curl -fsSL "https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer" -o "${RUNNER_TEMP}/DeveloperIDG2CA.cer"; then
+            security import "${RUNNER_TEMP}/DeveloperIDG2CA.cer" -k "${KEYCHAIN_PATH}" || true
+            rm -f "${RUNNER_TEMP}/DeveloperIDG2CA.cer"
+          fi
+
+          security import "${CERT_PATH}" -P "${MACOS_CERT_PASSWORD}" -A -t cert -f pkcs12 -k "${KEYCHAIN_PATH}"
+          rm -f "${CERT_PATH}"
+
+          # 保留系统原有钥匙串列表并将临时钥匙串置顶，确保根证书链完整
+          # shellcheck disable=SC2046
+          security list-keychain -d user -s "${KEYCHAIN_PATH}" $(security list-keychain -d user | tr -d '"')
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${KEYCHAIN_PASSWORD}" "${KEYCHAIN_PATH}" >/dev/null
+
+          SIGN_IDENTITY="${MACOS_SIGN_IDENTITY}"
+          if [[ -z "${SIGN_IDENTITY}" ]]; then
+            SIGN_IDENTITY="$(security find-identity -v -p codesigning "${KEYCHAIN_PATH}" | sed -n 's/.*"\(Developer ID Application:[^"]*\)".*/\1/p' | head -n 1)"
+          fi
+          if [[ -z "${SIGN_IDENTITY}" ]]; then
+            echo "No valid Developer ID Application identity found in imported certificate" >&2
+            exit 1
+          fi
+
+          echo "CODESIGN_IDENTITY=${SIGN_IDENTITY}" >> "${GITHUB_ENV}"
+          echo "keychain_path=${KEYCHAIN_PATH}" >> "${GITHUB_OUTPUT}"
+          echo "Using signing identity: ${SIGN_IDENTITY}"
+
+      - name: Build, sign & notarize macOS arm64 & x64 DMG installers
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: make dmg-all VERSION="${{ steps.meta.outputs.version }}"
+
+      - name: Cleanup temporary signing keychain
+        if: always() && steps.codesign.outputs.keychain_path != ''
+        run: security delete-keychain "${{ steps.codesign.outputs.keychain_path }}" || true
+
+      - name: Write macOS build summary
+        run: |
+          {
+            echo "### macOS Artifacts (v${{ steps.meta.outputs.version }})"
+            echo '```text'
+            cat build/bin/checksums.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload macOS DMG workflow artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: WindowGear-${{ steps.meta.outputs.version }}-macos-dmg
+          path: |
+            build/bin/WindowGear_${{ steps.meta.outputs.version }}_darwin_arm64.dmg
+            build/bin/WindowGear_${{ steps.meta.outputs.version }}_darwin_x64.dmg
+            build/bin/checksums.txt
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [release-macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: dist-release
+          merge-multiple: true
+
+      - name: Generate unified SHA-256 checksums
+        run: |
+          cd dist-release
+          rm -f checksums.txt
+          sha256sum WindowGear_* | sort -k 2 > checksums.txt
+          cat checksums.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          name: WindowGear v${{ needs.release-macos.outputs.version }}
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          files: |
+            dist-release/WindowGear_*
+            dist-release/checksums.txt
