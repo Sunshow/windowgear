@@ -3,12 +3,14 @@ import Combine
 import Foundation
 
 struct AppAutoCaptureRule: Codable, Identifiable, Equatable, Sendable {
-    /// Stable per-app key: bundleIdentifier when available (e.g. "com.google.Chrome"), else normalized "name:<appName>".
+    /// Stable per-app key: normalized bundleIdentifier when available (e.g. "com.google.Chrome"), else normalized "app:<appName>".
     let id: String
     var bundleIdentifier: String?
     var appName: String
     var autoCaptureOnLaunch: Bool
     var dontAskAgain: Bool
+    /// Optional explicit user override for preserving original window aspect ratio (`nil` = automatic detection).
+    var aspectRatioLockOverride: Bool? = nil
     var updatedAt: Date
 }
 
@@ -52,7 +54,7 @@ final class AutoCaptureRuleStore: ObservableObject {
     }
 
     nonisolated static func makeRuleKey(bundleIdentifier: String?, appName: String) -> String {
-        if let bundleID = bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+        if let bundleID = RemoteStreamDetector.normalizedBundleIdentifier(bundleIdentifier),
            !bundleID.isEmpty {
             return bundleID
         }
@@ -75,6 +77,49 @@ final class AutoCaptureRuleStore: ObservableObject {
         return !existing.autoCaptureOnLaunch && !existing.dontAskAgain
     }
 
+    func effectiveAspectRatioLock(
+        bundleIdentifier: String?,
+        appName: String,
+        defaultLocked: Bool
+    ) -> Bool {
+        if let override = rule(forBundleIdentifier: bundleIdentifier, appName: appName)?.aspectRatioLockOverride {
+            return override
+        }
+        return defaultLocked
+    }
+
+    func setAspectRatioLockOverride(
+        _ locked: Bool?,
+        bundleIdentifier: String?,
+        appName: String
+    ) {
+        let normalizedBundle = RemoteStreamDetector.normalizedBundleIdentifier(bundleIdentifier)
+        let key = Self.makeRuleKey(bundleIdentifier: normalizedBundle, appName: appName)
+        if let idx = rules.firstIndex(where: { $0.id == key }) {
+            rules[idx].aspectRatioLockOverride = locked
+            if !appName.isEmpty {
+                rules[idx].appName = appName
+            }
+            if let normalizedBundle, !normalizedBundle.isEmpty {
+                rules[idx].bundleIdentifier = normalizedBundle
+            }
+            rules[idx].updatedAt = Date()
+        } else if locked != nil {
+            let newRule = AppAutoCaptureRule(
+                id: key,
+                bundleIdentifier: normalizedBundle,
+                appName: appName,
+                autoCaptureOnLaunch: false,
+                dontAskAgain: false,
+                aspectRatioLockOverride: locked,
+                updatedAt: Date()
+            )
+            rules.append(newRule)
+        }
+        sortRules()
+        persist()
+    }
+
     var hasAnyEnabledAutoCaptureRules: Bool {
         rules.contains { $0.autoCaptureOnLaunch }
     }
@@ -85,7 +130,8 @@ final class AutoCaptureRuleStore: ObservableObject {
         bundleIdentifier: String?,
         appName: String
     ) {
-        let key = Self.makeRuleKey(bundleIdentifier: bundleIdentifier, appName: appName)
+        let normalizedBundle = RemoteStreamDetector.normalizedBundleIdentifier(bundleIdentifier)
+        let key = Self.makeRuleKey(bundleIdentifier: normalizedBundle, appName: appName)
         if let idx = rules.firstIndex(where: { $0.id == key }) {
             rules[idx].autoCaptureOnLaunch = enabled
             if let dontAsk = dontAskAgain {
@@ -94,14 +140,14 @@ final class AutoCaptureRuleStore: ObservableObject {
             if !appName.isEmpty {
                 rules[idx].appName = appName
             }
-            if let bundleIdentifier, !bundleIdentifier.isEmpty {
-                rules[idx].bundleIdentifier = bundleIdentifier
+            if let normalizedBundle, !normalizedBundle.isEmpty {
+                rules[idx].bundleIdentifier = normalizedBundle
             }
             rules[idx].updatedAt = Date()
         } else {
             let newRule = AppAutoCaptureRule(
                 id: key,
-                bundleIdentifier: bundleIdentifier,
+                bundleIdentifier: normalizedBundle,
                 appName: appName,
                 autoCaptureOnLaunch: enabled,
                 dontAskAgain: dontAskAgain ?? false,
@@ -118,14 +164,15 @@ final class AutoCaptureRuleStore: ObservableObject {
         bundleIdentifier: String?,
         appName: String
     ) {
-        let key = Self.makeRuleKey(bundleIdentifier: bundleIdentifier, appName: appName)
+        let normalizedBundle = RemoteStreamDetector.normalizedBundleIdentifier(bundleIdentifier)
+        let key = Self.makeRuleKey(bundleIdentifier: normalizedBundle, appName: appName)
         if let idx = rules.firstIndex(where: { $0.id == key }) {
             rules[idx].dontAskAgain = dontAsk
             rules[idx].updatedAt = Date()
         } else {
             let newRule = AppAutoCaptureRule(
                 id: key,
-                bundleIdentifier: bundleIdentifier,
+                bundleIdentifier: normalizedBundle,
                 appName: appName,
                 autoCaptureOnLaunch: false,
                 dontAskAgain: dontAsk,

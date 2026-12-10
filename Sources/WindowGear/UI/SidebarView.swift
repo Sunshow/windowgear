@@ -232,6 +232,16 @@ struct SidebarView: View {
                         .lineLimit(1)
                         .truncationMode(.tail)
 
+                    if group.isRemoteStreamApp {
+                        Text("远程")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(Color.cyan)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background(Capsule().fill(Color.cyan.opacity(0.16)))
+                            .help("远程串流应用（默认等比防变形）")
+                    }
+
                     if isAutoEnabled {
                         Image(systemName: "bolt.fill")
                             .font(.system(size: 9.5))
@@ -281,7 +291,11 @@ struct SidebarView: View {
                 ]
             )
         )
-        .help("\(group.appName)（\(group.windows.count) 个窗口）")
+        .help(
+            group.isRemoteStreamApp
+                ? "\(group.appName) · 远程串流（\(group.windows.count) 个窗口）"
+                : "\(group.appName)（\(group.windows.count) 个窗口）"
+        )
     }
 
     // MARK: - Bottom Actions

@@ -89,4 +89,91 @@ enum ScreenCoordinateConverter {
         let y = fallbackScreen.midY - height / 2
         return CGRect(x: round(x), y: round(y), width: round(width), height: round(height))
     }
+
+    /// Computes a centered sub-rectangle inside `viewport` that preserves `aspectRatio` (`width / height`),
+    /// preventing non-uniform pixel stretching for video-streamed remote windows (e.g. OpenUU).
+    static func aspectFitRect(in viewport: CGRect, aspectRatio: CGFloat) -> CGRect {
+        guard viewport.width > 1,
+              viewport.height > 1,
+              aspectRatio.isFinite,
+              aspectRatio >= 0.1,
+              aspectRatio <= 10.0 else {
+            return viewport
+        }
+
+        let viewportAspect = viewport.width / viewport.height
+        // Within ~0.4% (sub-3px on a typical window), fill the viewport directly with zero matte border.
+        if abs(viewportAspect - aspectRatio) / max(aspectRatio, 0.1) <= 0.004 {
+            return viewport
+        }
+
+        if viewportAspect > aspectRatio {
+            // Viewport is wider than target aspect -> pillarbox left & right
+            let fittedHeight = round(viewport.height)
+            let fittedWidth = min(viewport.width, max(100, round(fittedHeight * aspectRatio)))
+            let offsetX = round((viewport.width - fittedWidth) / 2.0)
+            return CGRect(
+                x: round(viewport.origin.x) + offsetX,
+                y: round(viewport.origin.y),
+                width: fittedWidth,
+                height: fittedHeight
+            )
+        } else {
+            // Viewport is taller than target aspect -> letterbox top & bottom
+            let fittedWidth = round(viewport.width)
+            let fittedHeight = min(viewport.height, max(100, round(fittedWidth / aspectRatio)))
+            let offsetY = round((viewport.height - fittedHeight) / 2.0)
+            return CGRect(
+                x: round(viewport.origin.x),
+                y: round(viewport.origin.y) + offsetY,
+                width: fittedWidth,
+                height: fittedHeight
+            )
+        }
+    }
+
+    /// Computes a new full viewport Quartz rect snapped to `aspectRatio` while keeping the top-left Quartz anchor
+    /// stable (so the container's top bar does not jump away from the cursor) and respecting display bounds.
+    static func snappedViewportRect(
+        for currentViewport: CGRect,
+        aspectRatio: CGFloat,
+        minViewportSize: CGSize,
+        maxViewportSize: CGSize? = nil
+    ) -> CGRect {
+        guard currentViewport.width > 1,
+              currentViewport.height > 1,
+              aspectRatio.isFinite,
+              aspectRatio >= 0.1,
+              aspectRatio <= 10.0 else {
+            return currentViewport
+        }
+
+        let minW = max(160, minViewportSize.width)
+        let minH = max(120, minViewportSize.height)
+        let maxW = max(minW, maxViewportSize?.width ?? 10_000)
+        let maxH = max(minH, maxViewportSize?.height ?? 10_000)
+
+        var targetW = min(max(round(currentViewport.width), minW), maxW)
+        var targetH = round(targetW / aspectRatio)
+
+        if targetH < minH {
+            targetH = minH
+            targetW = min(maxW, max(minW, round(targetH * aspectRatio)))
+        }
+        if targetH > maxH {
+            targetH = maxH
+            targetW = min(maxW, max(minW, round(targetH * aspectRatio)))
+        }
+        if targetW > maxW {
+            targetW = maxW
+            targetH = min(maxH, max(minH, round(targetW / aspectRatio)))
+        }
+
+        return CGRect(
+            x: round(currentViewport.origin.x),
+            y: round(currentViewport.origin.y),
+            width: targetW,
+            height: targetH
+        )
+    }
 }

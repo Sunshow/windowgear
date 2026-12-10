@@ -4,9 +4,13 @@ import Foundation
 
 @MainActor
 protocol ContainerWindowControlling: AnyObject {
+    func minimumViewportSize() -> CGSize
+    func maximumVisibleViewportSize() -> CGSize
+    func clampContainerAppKitFrameToScreenTop(_ proposedFrame: CGRect) -> CGRect
     func viewportQuartzRect() -> CGRect
     func viewportQuartzRect(forContainerAppKitFrame containerFrame: CGRect) -> CGRect
-    func wrapContainerAroundViewport(quartzRect: CGRect)
+    func setViewportCutout(quartzRect: CGRect?)
+    func wrapContainerAroundViewport(quartzRect: CGRect, cutoutQuartzRect: CGRect?)
     func setDirectContainerFrame(_ appKitFrame: CGRect)
     func updateViewportPresentation()
     func updateAutoCapturePromptPresentation()
@@ -17,6 +21,12 @@ protocol ContainerWindowControlling: AnyObject {
     func minimizeContainer()
     func toggleZoomContainer()
     func requestCloseContainer()
+}
+
+extension ContainerWindowControlling {
+    func wrapContainerAroundViewport(quartzRect: CGRect) {
+        wrapContainerAroundViewport(quartzRect: quartzRect, cutoutQuartzRect: nil)
+    }
 }
 
 enum ViewportOverlayTab: String, CaseIterable {
@@ -61,6 +71,8 @@ final class WorkspaceStore: ObservableObject {
     private var lastSelectedWindowByGroup: [String: CGWindowID] = [:]
     /// Remembers last applied Quartz size per window ID so tab switching skips redundant 3-step resizing when size already matches.
     private var lastAppliedSizeByWindow: [CGWindowID: CGSize] = [:]
+    /// Cooldown timestamp preventing resize ping-pong when a remote stream window updates its own resolution externally.
+    private var lastExternalAspectSyncAtByWindow: [CGWindowID: CFAbsoluteTime] = [:]
     /// Windows explicitly released by the user in this session (won't be re-sucked by live auto-capture).
     private var manuallyReleasedWindowIDs: Set<CGWindowID> = []
     private var hasPerformedStartupAutoCapture: Bool = false
@@ -120,6 +132,19 @@ final class WorkspaceStore: ObservableObject {
 
     var shouldUseTransparentViewportCutout: Bool {
         isAccessibilityTrusted && !isWindowPickerPresented && activeWindow != nil
+    }
+
+    /// True when the active window is aspect-locked and the current container viewport leaves visible letterbox/pillarbox margins.
+    var activeWindowHasAspectMatteBars: Bool {
+        guard shouldUseTransparentViewportCutout,
+              let active = activeWindow,
+              active.isAspectRatioLocked,
+              let controller = containerController else {
+            return false
+        }
+        let vp = controller.viewportQuartzRect()
+        let fitted = ScreenCoordinateConverter.aspectFitRect(in: vp, aspectRatio: active.preferredAspectRatio)
+        return abs(vp.width - fitted.width) > 2.0 || abs(vp.height - fitted.height) > 2.0
     }
 
     // MARK: - Container Window Actions (Custom Traffic Lights)
@@ -285,6 +310,15 @@ final class WorkspaceStore: ObservableObject {
         containerController?.ensureContainerVisible()
 
         let safeOriginalFrame = ScreenCoordinateConverter.clampToVisibleScreen(discovered.frame)
+        let aspectSourceSize = (discovered.frame.width > 10 && discovered.frame.height > 10)
+            ? discovered.frame.size
+            : safeOriginalFrame.size
+        let initialAspect = RemoteStreamDetector.validAspectRatio(for: aspectSourceSize)
+        let lockAspect = autoCaptureStore.effectiveAspectRatioLock(
+            bundleIdentifier: discovered.bundleIdentifier,
+            appName: discovered.appName,
+            defaultLocked: discovered.isRemoteStreamWindow
+        )
         let managed = ManagedWindow(
             id: discovered.id,
             pid: discovered.pid,
@@ -293,6 +327,9 @@ final class WorkspaceStore: ObservableObject {
             appName: discovered.appName,
             title: discovered.title,
             originalFrame: safeOriginalFrame,
+            isRemoteStreamWindow: discovered.isRemoteStreamWindow,
+            isAspectRatioLocked: lockAspect,
+            preferredAspectRatio: initialAspect,
             axElement: discovered.axElement,
             capturedAt: Date()
         )
@@ -304,7 +341,8 @@ final class WorkspaceStore: ObservableObject {
             isWindowPickerPresented = false
             selectWindow(managed.id, forceResize: true, unminimizeTarget: discovered.isMinimized)
             if isManualUserCapture {
-                showStatus("已收入：\(managed.appName) - \(managed.title)")
+                let prefix = lockAspect ? "已等比收入" : "已收入"
+                showStatus("\(prefix)：\(managed.appName) - \(managed.title)")
             }
         } else {
             let parkingOrigin = ScreenCoordinateConverter.safeParkingOrigin()
@@ -547,6 +585,7 @@ final class WorkspaceStore: ObservableObject {
         guard let (group, removedWindow) = removeManagedWindow(windowID) else { return }
         manuallyReleasedWindowIDs.insert(windowID)
         lastAppliedSizeByWindow.removeValue(forKey: windowID)
+        lastExternalAspectSyncAtByWindow.removeValue(forKey: windowID)
         RecoveryStore.saveSnapshot(allManagedWindows)
 
         let restoreFrame = ScreenCoordinateConverter.clampToVisibleScreen(removedWindow.originalFrame)
@@ -584,6 +623,7 @@ final class WorkspaceStore: ObservableObject {
         for win in windowsToRestore {
             manuallyReleasedWindowIDs.insert(win.id)
             lastAppliedSizeByWindow.removeValue(forKey: win.id)
+            lastExternalAspectSyncAtByWindow.removeValue(forKey: win.id)
         }
         lastSelectedWindowByGroup.removeValue(forKey: groupID)
         RecoveryStore.saveSnapshot(allManagedWindows)
@@ -620,6 +660,7 @@ final class WorkspaceStore: ObservableObject {
         appGroups.removeAll()
         lastSelectedWindowByGroup.removeAll()
         lastAppliedSizeByWindow.removeAll()
+        lastExternalAspectSyncAtByWindow.removeAll()
         selectedAppGroupID = nil
         activeWindowID = nil
         activeWindowObserver?.stop()
@@ -647,6 +688,7 @@ final class WorkspaceStore: ObservableObject {
     func closeUnderlyingApplicationWindow(_ windowID: CGWindowID) {
         guard let (group, target) = removeManagedWindow(windowID) else { return }
         lastAppliedSizeByWindow.removeValue(forKey: windowID)
+        lastExternalAspectSyncAtByWindow.removeValue(forKey: windowID)
         RecoveryStore.saveSnapshot(allManagedWindows)
 
         let nextSelection = chooseFallbackWindow(afterRemovingFrom: group.id)
@@ -690,28 +732,51 @@ final class WorkspaceStore: ObservableObject {
 
     func updateInteractiveContainerMove(proposedContainerAppKitFrame: CGRect) {
         guard let controller = containerController else { return }
+        let clampedContainerFrame = controller.clampContainerAppKitFrameToScreenTop(proposedContainerAppKitFrame)
 
         // If no hosted window is currently displayed in cutout, move the panel directly at 120Hz.
         guard shouldUseTransparentViewportCutout, let active = activeWindow else {
-            controller.setDirectContainerFrame(proposedContainerAppKitFrame)
+            controller.setDirectContainerFrame(clampedContainerFrame)
             return
         }
 
         suppressAXObserver(for: 0.35)
-        let desiredViewportQuartz = controller.viewportQuartzRect(forContainerAppKitFrame: proposedContainerAppKitFrame)
-        let cachedSize = lastAppliedSizeByWindow[active.id] ?? desiredViewportQuartz.size
+        let desiredViewportQuartz = controller.viewportQuartzRect(forContainerAppKitFrame: clampedContainerFrame)
+        let isAspectLocked = active.isAspectRatioLocked
+        let desiredHostedQuartz = isAspectLocked
+            ? ScreenCoordinateConverter.aspectFitRect(in: desiredViewportQuartz, aspectRatio: active.preferredAspectRatio)
+            : desiredViewportQuartz
+        let offsetX = desiredHostedQuartz.origin.x - desiredViewportQuartz.origin.x
+        let offsetY = desiredHostedQuartz.origin.y - desiredViewportQuartz.origin.y
+        let cachedSize = lastAppliedSizeByWindow[active.id] ?? desiredHostedQuartz.size
 
         frameSyncCoalescer.schedule(
             WindowFrameSyncCoalescer.SyncJob(
                 element: active.axElement,
                 windowID: active.id,
-                targetRect: desiredViewportQuartz,
+                targetRect: desiredHostedQuartz,
                 cachedSize: cachedSize,
                 positionOnly: true,
-                onAppliedActualFrame: { [weak self] wid, actualQuartz in
+                onAppliedActualFrame: { [weak self] wid, actualHostedQuartz in
                     guard let self, self.activeWindowID == wid, self.shouldUseTransparentViewportCutout else { return }
                     self.suppressAXObserver(for: 0.25)
-                    self.containerController?.wrapContainerAroundViewport(quartzRect: actualQuartz)
+                    if isAspectLocked {
+                        let actualFullViewport = CGRect(
+                            x: actualHostedQuartz.origin.x - offsetX,
+                            y: actualHostedQuartz.origin.y - offsetY,
+                            width: desiredViewportQuartz.width,
+                            height: desiredViewportQuartz.height
+                        )
+                        self.containerController?.wrapContainerAroundViewport(
+                            quartzRect: actualFullViewport,
+                            cutoutQuartzRect: actualHostedQuartz
+                        )
+                    } else {
+                        self.containerController?.wrapContainerAroundViewport(
+                            quartzRect: actualHostedQuartz,
+                            cutoutQuartzRect: nil
+                        )
+                    }
                     self.containerController?.orderContainerAbove(windowID: wid)
                 }
             )
@@ -728,19 +793,38 @@ final class WorkspaceStore: ObservableObject {
 
         suppressAXObserver(for: 0.4)
         let desiredViewportQuartz = controller.viewportQuartzRect(forContainerAppKitFrame: proposedContainerAppKitFrame)
+        let isAspectLocked = active.isAspectRatioLocked
+        let desiredHostedQuartz = isAspectLocked
+            ? ScreenCoordinateConverter.aspectFitRect(in: desiredViewportQuartz, aspectRatio: active.preferredAspectRatio)
+            : desiredViewportQuartz
 
         frameSyncCoalescer.schedule(
             WindowFrameSyncCoalescer.SyncJob(
                 element: active.axElement,
                 windowID: active.id,
-                targetRect: desiredViewportQuartz,
+                targetRect: desiredHostedQuartz,
                 cachedSize: nil,
                 positionOnly: false,
-                onAppliedActualFrame: { [weak self] wid, actualQuartz in
+                onAppliedActualFrame: { [weak self] wid, actualHostedQuartz in
                     guard let self, self.activeWindowID == wid, self.shouldUseTransparentViewportCutout else { return }
-                    self.lastAppliedSizeByWindow[wid] = actualQuartz.size
+                    self.lastAppliedSizeByWindow[wid] = actualHostedQuartz.size
                     self.suppressAXObserver(for: 0.25)
-                    self.containerController?.wrapContainerAroundViewport(quartzRect: actualQuartz)
+                    if isAspectLocked {
+                        let resolvedViewport = Self.resolveViewportAroundAspectLockedWindow(
+                            desiredViewport: desiredViewportQuartz,
+                            desiredHosted: desiredHostedQuartz,
+                            actualHosted: actualHostedQuartz
+                        )
+                        self.containerController?.wrapContainerAroundViewport(
+                            quartzRect: resolvedViewport,
+                            cutoutQuartzRect: actualHostedQuartz
+                        )
+                    } else {
+                        self.containerController?.wrapContainerAroundViewport(
+                            quartzRect: actualHostedQuartz,
+                            cutoutQuartzRect: nil
+                        )
+                    }
                     self.containerController?.orderContainerAbove(windowID: wid)
                 }
             )
@@ -766,6 +850,79 @@ final class WorkspaceStore: ObservableObject {
     func realignActiveWindowAndFocus() {
         guard let active = activeWindow else { return }
         activateAndOrderHostedWindow(active, previousWindow: nil, forceResize: true)
+    }
+
+    // MARK: - Aspect Ratio Preservation (Remote Stream Compatibility)
+
+    func toggleActiveWindowAspectRatioLock() {
+        guard let wid = activeWindowID else { return }
+        toggleAspectRatioLock(for: wid)
+    }
+
+    func toggleAspectRatioLock(for windowID: CGWindowID) {
+        guard let (gIdx, wIdx) = findWindowIndices(windowID) else { return }
+        var win = appGroups[gIdx].windows[wIdx]
+        let nextLocked = !win.isAspectRatioLocked
+        win.isAspectRatioLocked = nextLocked
+        if nextLocked {
+            win.preferredAspectRatio = RemoteStreamDetector.validAspectRatio(
+                for: win.originalFrame.size,
+                fallback: win.preferredAspectRatio
+            )
+        }
+        appGroups[gIdx].windows[wIdx] = win
+
+        // Persist per-app override unless the host bundle mixes a local launcher panel with remote stream windows.
+        let lowerBID = win.bundleIdentifier?.lowercased()
+        if lowerBID != RemoteStreamDetector.openUUBundleID && lowerBID != "com.netease.uuremote" {
+            let overrideVal: Bool? = (nextLocked == win.isRemoteStreamWindow) ? nil : nextLocked
+            autoCaptureStore.setAspectRatioLockOverride(
+                overrideVal,
+                bundleIdentifier: win.bundleIdentifier,
+                appName: win.appName
+            )
+        }
+
+        if activeWindowID == windowID && !isWindowPickerPresented {
+            activateAndOrderHostedWindow(win, previousWindow: nil, forceResize: true)
+        } else {
+            containerController?.updateViewportPresentation()
+        }
+
+        showStatus(nextLocked ? "已开启原始比例锁定（防串流文字变形）" : "已切换为自由铺满视口")
+    }
+
+    func snapContainerToActiveWindowAspectRatio() {
+        guard let wid = activeWindowID else { return }
+        snapContainerToWindowAspectRatio(wid)
+    }
+
+    func snapContainerToWindowAspectRatio(_ windowID: CGWindowID) {
+        guard let controller = containerController,
+              let (gIdx, wIdx) = findWindowIndices(windowID) else {
+            return
+        }
+        var win = appGroups[gIdx].windows[wIdx]
+        if !win.isAspectRatioLocked {
+            win.isAspectRatioLocked = true
+            appGroups[gIdx].windows[wIdx] = win
+        }
+
+        if activeWindowID != windowID || isWindowPickerPresented {
+            selectWindow(windowID, forceResize: false)
+        }
+
+        let currentVP = controller.viewportQuartzRect()
+        let snappedVP = ScreenCoordinateConverter.snappedViewportRect(
+            for: currentVP,
+            aspectRatio: win.preferredAspectRatio,
+            minViewportSize: controller.minimumViewportSize(),
+            maxViewportSize: controller.maximumVisibleViewportSize()
+        )
+        suppressAXObserver(for: 0.45)
+        controller.wrapContainerAroundViewport(quartzRect: snappedVP, cutoutQuartzRect: snappedVP)
+        activateAndOrderHostedWindow(win, previousWindow: nil, forceResize: true)
+        showStatus("容器已贴合窗口原始比例")
     }
 
     func containerWillMinimize() {
@@ -794,6 +951,29 @@ final class WorkspaceStore: ObservableObject {
         }
     }
 
+    private static func resolveViewportAroundAspectLockedWindow(
+        desiredViewport: CGRect,
+        desiredHosted: CGRect,
+        actualHosted: CGRect
+    ) -> CGRect {
+        var resolved = desiredViewport
+        let dx = actualHosted.origin.x - desiredHosted.origin.x
+        let dy = actualHosted.origin.y - desiredHosted.origin.y
+        if abs(dx) > 1.5 {
+            resolved.origin.x += dx
+        }
+        if abs(dy) > 1.5 {
+            resolved.origin.y += dy
+        }
+        if actualHosted.width > resolved.width + 1.5 {
+            resolved.size.width = actualHosted.width
+        }
+        if actualHosted.height > resolved.height + 1.5 {
+            resolved.size.height = actualHosted.height
+        }
+        return resolved
+    }
+
     private func activateAndOrderHostedWindow(
         _ target: ManagedWindow,
         previousWindow: ManagedWindow?,
@@ -802,6 +982,10 @@ final class WorkspaceStore: ObservableObject {
     ) {
         guard let controller = containerController else { return }
         let viewportRect = controller.viewportQuartzRect()
+        let isAspectLocked = target.isAspectRatioLocked
+        let desiredHostedRect = isAspectLocked
+            ? ScreenCoordinateConverter.aspectFitRect(in: viewportRect, aspectRatio: target.preferredAspectRatio)
+            : viewportRect
         let parkingOrigin = ScreenCoordinateConverter.safeParkingOrigin()
         let cachedSize = forceResize ? nil : lastAppliedSizeByWindow[target.id]
         let myPID = selfPID
@@ -809,6 +993,12 @@ final class WorkspaceStore: ObservableObject {
         isSwitchingWindow = true
         suppressAXObserver(for: 0.60)
         postSwitchBurialGuardUntil = CFAbsoluteTimeGetCurrent() + 0.75
+
+        // When transitioning into an aspect-locked window, pre-frame the matte strips so parking previousWindow
+        // never exposes desktop wallpaper in the letterbox/pillarbox margins during Z-order settlement.
+        if isAspectLocked {
+            controller.setViewportCutout(quartzRect: desiredHostedRect)
+        }
 
         // Keep WindowGear visible at the front during transition; never jump to target.id's old buried Z-order.
         controller.keepContainerFrontNonActivating()
@@ -818,7 +1008,7 @@ final class WorkspaceStore: ObservableObject {
             //    so the viewport never flashes empty desktop/background, and target never raises at its parked corner first!
             let actualRect = AccessibilityBridge.setFrame(
                 target.axElement,
-                frame: viewportRect,
+                frame: desiredHostedRect,
                 skipSizeIfMatching: cachedSize,
                 interactive: !unminimizeTarget && cachedSize != nil
             )
@@ -872,7 +1062,27 @@ final class WorkspaceStore: ObservableObject {
                 guard self.activeWindowID == target.id, self.shouldUseTransparentViewportCutout else { return }
 
                 self.suppressAXObserver(for: 0.35)
-                self.containerController?.wrapContainerAroundViewport(quartzRect: actualRect)
+                if isAspectLocked {
+                    let currentVP = self.containerController?.viewportQuartzRect() ?? viewportRect
+                    let currentDesiredHosted = ScreenCoordinateConverter.aspectFitRect(
+                        in: currentVP,
+                        aspectRatio: target.preferredAspectRatio
+                    )
+                    let resolvedVP = Self.resolveViewportAroundAspectLockedWindow(
+                        desiredViewport: currentVP,
+                        desiredHosted: currentDesiredHosted,
+                        actualHosted: actualRect
+                    )
+                    self.containerController?.wrapContainerAroundViewport(
+                        quartzRect: resolvedVP,
+                        cutoutQuartzRect: actualRect
+                    )
+                } else {
+                    self.containerController?.wrapContainerAroundViewport(
+                        quartzRect: actualRect,
+                        cutoutQuartzRect: nil
+                    )
+                }
 
                 if reachedFront {
                     self.containerController?.orderContainerAbove(windowID: target.id)
@@ -919,8 +1129,59 @@ final class WorkspaceStore: ObservableObject {
                 }
                 // Ignore if window was somehow parked
                 guard !ScreenCoordinateConverter.isEffectivelyOffScreen(newQuartzFrame) else { return }
+                if let (gIdx, wIdx) = self.findWindowIndices(wid),
+                   self.appGroups[gIdx].windows[wIdx].isAspectRatioLocked {
+                    var activeWin = self.appGroups[gIdx].windows[wIdx]
+                    let knownSize = self.lastAppliedSizeByWindow[wid]
+                    let isPositionOnlyMove = knownSize.map {
+                        abs(newQuartzFrame.width - $0.width) <= 2.5 && abs(newQuartzFrame.height - $0.height) <= 2.5
+                    } ?? false
+
+                    if isPositionOnlyMove, let controller = self.containerController {
+                        let currentVP = controller.viewportQuartzRect()
+                        let expectedFitted = ScreenCoordinateConverter.aspectFitRect(
+                            in: currentVP,
+                            aspectRatio: activeWin.preferredAspectRatio
+                        )
+                        let dx = newQuartzFrame.origin.x - expectedFitted.origin.x
+                        let dy = newQuartzFrame.origin.y - expectedFitted.origin.y
+                        let shiftedVP = CGRect(
+                            x: currentVP.origin.x + dx,
+                            y: currentVP.origin.y + dy,
+                            width: currentVP.width,
+                            height: currentVP.height
+                        )
+                        self.suppressAXObserver(for: 0.15)
+                        controller.wrapContainerAroundViewport(quartzRect: shiftedVP, cutoutQuartzRect: newQuartzFrame)
+                        controller.orderContainerAbove(windowID: wid)
+                    } else if newQuartzFrame.width >= 100 && newQuartzFrame.height >= 100 {
+                        // Remote stream window updated its own frame externally (e.g. OpenUU remote host resized):
+                        // adopt the new remote stream aspect ratio and re-fit smoothly inside our current viewport.
+                        let updatedAspect = RemoteStreamDetector.validAspectRatio(
+                            for: newQuartzFrame.size,
+                            fallback: activeWin.preferredAspectRatio
+                        )
+                        activeWin.preferredAspectRatio = updatedAspect
+                        self.appGroups[gIdx].windows[wIdx] = activeWin
+
+                        let now = CFAbsoluteTimeGetCurrent()
+                        if now - (self.lastExternalAspectSyncAtByWindow[wid] ?? 0) > 0.8 {
+                            self.lastExternalAspectSyncAtByWindow[wid] = now
+                            self.activateAndOrderHostedWindow(activeWin, previousWindow: nil, forceResize: true)
+                        } else {
+                            self.lastAppliedSizeByWindow[wid] = newQuartzFrame.size
+                            self.containerController?.wrapContainerAroundViewport(
+                                quartzRect: newQuartzFrame,
+                                cutoutQuartzRect: newQuartzFrame
+                            )
+                            self.containerController?.orderContainerAbove(windowID: wid)
+                        }
+                    }
+                    return
+                }
+
                 self.lastAppliedSizeByWindow[wid] = newQuartzFrame.size
-                self.containerController?.wrapContainerAroundViewport(quartzRect: newQuartzFrame)
+                self.containerController?.wrapContainerAroundViewport(quartzRect: newQuartzFrame, cutoutQuartzRect: nil)
                 self.containerController?.orderContainerAbove(windowID: wid)
 
             case .titleChanged(let wid, let newTitle):
@@ -973,6 +1234,7 @@ final class WorkspaceStore: ObservableObject {
         let wasActive = (wid == activeWindowID)
         guard let (group, _) = removeManagedWindow(wid) else { return }
         lastAppliedSizeByWindow.removeValue(forKey: wid)
+        lastExternalAspectSyncAtByWindow.removeValue(forKey: wid)
         RecoveryStore.saveSnapshot(allManagedWindows)
 
         if wasActive {
@@ -1003,10 +1265,20 @@ final class WorkspaceStore: ObservableObject {
                 bundleIdentifier: window.bundleIdentifier,
                 appName: window.appName,
                 icon: icon,
+                isRemoteStreamApp: RemoteStreamDetector.isOpenUUDockProxy(bundleIdentifier: window.bundleIdentifier),
                 windows: [window]
             )
             appGroups.append(newGroup)
         }
+    }
+
+    private func findWindowIndices(_ windowID: CGWindowID) -> (Int, Int)? {
+        for gIdx in appGroups.indices {
+            if let wIdx = appGroups[gIdx].windows.firstIndex(where: { $0.id == windowID }) {
+                return (gIdx, wIdx)
+            }
+        }
+        return nil
     }
 
     private func findWindow(_ windowID: CGWindowID) -> (AppGroup, ManagedWindow)? {
@@ -1106,6 +1378,7 @@ final class WorkspaceStore: ObservableObject {
                 needsReselect = true
             }
             lastAppliedSizeByWindow.removeValue(forKey: wid)
+            lastExternalAspectSyncAtByWindow.removeValue(forKey: wid)
             if let (group, _) = removeManagedWindow(wid) {
                 lastGroupID = group.id
             }

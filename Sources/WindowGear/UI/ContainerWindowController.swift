@@ -44,6 +44,144 @@ private final class FrameRailView: NSView {
     }
 }
 
+/// Opaque dark letterbox/pillarbox framing strip around an aspect-ratio-locked hosted window (such as OpenUU remote streaming).
+/// Blocks desktop/background window bleed-through, intercepts stray clicks, supports 1:1 lockstep dragging,
+/// double-click to snap container to aspect ratio, and right-click quick actions.
+private final class ViewportMatteView: NSView {
+    enum InnerEdge {
+        case top
+        case bottom
+        case left
+        case right
+    }
+
+    weak var store: WorkspaceStore?
+    let innerEdge: InnerEdge
+
+    init(innerEdge: InnerEdge) {
+        self.innerEdge = innerEdge
+        super.init(frame: .zero)
+        wantsLayer = true
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
+    }
+
+    override var mouseDownCanMoveWindow: Bool {
+        false
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor(calibratedRed: 0.075, green: 0.082, blue: 0.098, alpha: 0.99).setFill()
+        bounds.fill()
+
+        guard bounds.width >= 1, bounds.height >= 1 else { return }
+        NSColor.white.withAlphaComponent(0.10).setFill()
+        switch innerEdge {
+        case .bottom:
+            CGRect(x: 0, y: 0, width: bounds.width, height: 1).fill()
+        case .top:
+            CGRect(x: 0, y: bounds.height - 1, width: bounds.width, height: 1).fill()
+        case .right:
+            CGRect(x: bounds.width - 1, y: 0, width: 1, height: bounds.height).fill()
+        case .left:
+            CGRect(x: 0, y: 0, width: 1, height: bounds.height).fill()
+        }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        if event.modifierFlags.contains(.control) {
+            presentContextMenu(with: event)
+            return
+        }
+        guard let win = window, let store else { return }
+
+        if event.clickCount == 2 {
+            store.snapContainerToActiveWindowAspectRatio()
+            return
+        }
+
+        let startMouse = NSEvent.mouseLocation
+        let startFrame = win.frame
+        var didDrag = false
+
+        win.trackEvents(matching: [.leftMouseDragged, .leftMouseUp], timeout: NSEvent.foreverDuration, mode: .eventTracking) { trackedEvent, stop in
+            guard let trackedEvent else {
+                stop.pointee = true
+                return
+            }
+
+            switch trackedEvent.type {
+            case .leftMouseDragged:
+                let currentMouse = NSEvent.mouseLocation
+                let dx = currentMouse.x - startMouse.x
+                let dy = currentMouse.y - startMouse.y
+                if !didDrag {
+                    if hypot(dx, dy) < 1.5 {
+                        return
+                    }
+                    didDrag = true
+                    store.beginInteractiveContainerTransform()
+                }
+                var proposed = startFrame
+                proposed.origin.x = round(startFrame.origin.x + dx)
+                proposed.origin.y = round(startFrame.origin.y + dy)
+                store.updateInteractiveContainerMove(proposedContainerAppKitFrame: proposed)
+
+            case .leftMouseUp:
+                if didDrag {
+                    store.endInteractiveContainerTransform()
+                }
+                stop.pointee = true
+
+            default:
+                break
+            }
+        }
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        presentContextMenu(with: event)
+    }
+
+    private func presentContextMenu(with event: NSEvent) {
+        guard store != nil else { return }
+        let menu = NSMenu()
+        menu.appearance = NSAppearance(named: .darkAqua)
+
+        let snapItem = NSMenuItem(
+            title: "容器贴合此窗口比例（消除留边）",
+            action: #selector(handleSnapAspect),
+            keyEquivalent: ""
+        )
+        snapItem.target = self
+        menu.addItem(snapItem)
+
+        let unlockItem = NSMenuItem(
+            title: "关闭等比锁定（自由铺满视口）",
+            action: #selector(handleUnlockAspect),
+            keyEquivalent: ""
+        )
+        unlockItem.target = self
+        menu.addItem(unlockItem)
+
+        NSMenu.popUpContextMenu(menu, with: event, for: self)
+    }
+
+    @objc private func handleSnapAspect() {
+        store?.snapContainerToActiveWindowAspectRatio()
+    }
+
+    @objc private func handleUnlockAspect() {
+        store?.toggleActiveWindowAspectRatioLock()
+    }
+}
+
 /// Straddles the visible outer border of WindowGear (`5pt` invisible exterior halo + `3pt` on the visible edge = `8pt` total),
 /// matching macOS native NSWindow edge resize ergonomics so the resize cursor appears right at the outer border.
 private final class ResizeBorderOverlayView: NSView {
@@ -332,8 +470,14 @@ final class ContainerWindowController: NSWindowController, NSWindowDelegate, Con
     private let viewportOverlayHostingView: FirstMouseHostingView<ViewportOverlayView>
     private let bottomRailView = FrameRailView(frame: .zero)
     private let rightRailView = FrameRailView(frame: .zero)
+    private let topMatteView = ViewportMatteView(innerEdge: .bottom)
+    private let bottomMatteView = ViewportMatteView(innerEdge: .top)
+    private let leftMatteView = ViewportMatteView(innerEdge: .right)
+    private let rightMatteView = ViewportMatteView(innerEdge: .left)
     private let resizeOverlayView = ResizeBorderOverlayView(frame: .zero)
 
+    /// Exact Quartz rectangle of the hosted window inside the viewport when aspect-ratio locking leaves matte margins.
+    private var activeCutoutQuartzRect: CGRect?
     private var savedPreZoomFrame: CGRect?
     private var isContainerHiddenMinimized: Bool = false
     private var promptPanel: ContainerNSPanel?
@@ -373,6 +517,10 @@ final class ContainerWindowController: NSWindowController, NSWindowDelegate, Con
         super.init(window: panel)
         panel.delegate = self
         resizeOverlayView.store = store
+        topMatteView.store = store
+        bottomMatteView.store = store
+        leftMatteView.store = store
+        rightMatteView.store = store
 
         setupViewHierarchy(in: panel)
         store.containerController = self
@@ -400,6 +548,10 @@ final class ContainerWindowController: NSWindowController, NSWindowDelegate, Con
         rootView.addSubview(tabBarHostingView)
         rootView.addSubview(bottomRailView)
         rootView.addSubview(rightRailView)
+        rootView.addSubview(topMatteView)
+        rootView.addSubview(bottomMatteView)
+        rootView.addSubview(leftMatteView)
+        rootView.addSubview(rightMatteView)
         rootView.addSubview(viewportOverlayHostingView)
         rootView.addSubview(resizeOverlayView)
 
@@ -419,6 +571,43 @@ final class ContainerWindowController: NSWindowController, NSWindowDelegate, Con
         return CGRect(x: o + sbW, y: o + borderThickness, width: width, height: height)
     }
 
+    private func resolvedCutoutRectInView(within vp: CGRect) -> CGRect {
+        guard store.shouldUseTransparentViewportCutout,
+              let win = window else {
+            return vp
+        }
+
+        let targetQuartz: CGRect?
+        if let explicit = activeCutoutQuartzRect {
+            targetQuartz = explicit
+        } else if let active = store.activeWindow, active.isAspectRatioLocked {
+            let vpQuartz = viewportQuartzRect(forContainerAppKitFrame: win.frame)
+            targetQuartz = ScreenCoordinateConverter.aspectFitRect(
+                in: vpQuartz,
+                aspectRatio: active.preferredAspectRatio
+            )
+        } else {
+            targetQuartz = nil
+        }
+
+        guard let quartz = targetQuartz else {
+            return vp
+        }
+
+        let appKitRect = ScreenCoordinateConverter.quartzToAppKit(quartz)
+        let localRect = CGRect(
+            x: round(appKitRect.origin.x - win.frame.origin.x),
+            y: round(appKitRect.origin.y - win.frame.origin.y),
+            width: round(appKitRect.width),
+            height: round(appKitRect.height)
+        )
+        let intersected = localRect.intersection(vp)
+        if intersected.isNull || intersected.width < 10 || intersected.height < 10 {
+            return vp
+        }
+        return intersected
+    }
+
     private func layoutChromeSubviews() {
         let b = rootView.bounds
         let o = outerResizeHalo
@@ -426,6 +615,8 @@ final class ContainerWindowController: NSWindowController, NSWindowDelegate, Con
         let visibleH = max(0, b.height - 2 * o)
         let sbW = currentSidebarWidth
         let vp = computeViewportRectInView(for: b)
+        let useCutout = store.shouldUseTransparentViewportCutout
+        let cutout = resolvedCutoutRectInView(within: vp)
 
         sidebarHostingView.frame = CGRect(x: o, y: o, width: sbW, height: visibleH)
         tabBarHostingView.frame = CGRect(
@@ -446,13 +637,69 @@ final class ContainerWindowController: NSWindowController, NSWindowDelegate, Con
             width: borderThickness,
             height: max(0, visibleH - topBarHeight - borderThickness)
         )
+
+        let topMatteH = max(0, vp.maxY - cutout.maxY)
+        let bottomMatteH = max(0, cutout.minY - vp.minY)
+        let leftMatteW = max(0, cutout.minX - vp.minX)
+        let rightMatteW = max(0, vp.maxX - cutout.maxX)
+
+        topMatteView.frame = CGRect(x: vp.minX, y: cutout.maxY, width: vp.width, height: topMatteH)
+        bottomMatteView.frame = CGRect(x: vp.minX, y: vp.minY, width: vp.width, height: bottomMatteH)
+        leftMatteView.frame = CGRect(x: vp.minX, y: cutout.minY, width: leftMatteW, height: cutout.height)
+        rightMatteView.frame = CGRect(x: cutout.maxX, y: cutout.minY, width: rightMatteW, height: cutout.height)
+
+        topMatteView.isHidden = !useCutout || topMatteH < 0.5
+        bottomMatteView.isHidden = !useCutout || bottomMatteH < 0.5
+        leftMatteView.isHidden = !useCutout || leftMatteW < 0.5
+        rightMatteView.isHidden = !useCutout || rightMatteW < 0.5
+
+        topMatteView.needsDisplay = true
+        bottomMatteView.needsDisplay = true
+        leftMatteView.needsDisplay = true
+        rightMatteView.needsDisplay = true
+
         viewportOverlayHostingView.frame = vp
         resizeOverlayView.frame = b
         resizeOverlayView.needsDisplay = true
-        rootView.viewportRectInView = vp
+        rootView.viewportRectInView = useCutout ? cutout : vp
     }
 
     // MARK: - ContainerWindowControlling
+
+    func minimumViewportSize() -> CGSize {
+        let minWin = window?.minSize ?? NSSize(width: 730, height: 490)
+        let sbW = currentSidebarWidth
+        return CGSize(
+            width: max(160, minWin.width - 2 * outerResizeHalo - sbW - borderThickness),
+            height: max(120, minWin.height - 2 * outerResizeHalo - topBarHeight - borderThickness)
+        )
+    }
+
+    func maximumVisibleViewportSize() -> CGSize {
+        let rawVisible = window?.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let sbW = currentSidebarWidth
+        return CGSize(
+            width: max(320, rawVisible.width - sbW - borderThickness),
+            height: max(240, rawVisible.height - topBarHeight - borderThickness)
+        )
+    }
+
+    func clampContainerAppKitFrameToScreenTop(_ proposedFrame: CGRect) -> CGRect {
+        let screens = NSScreen.screens
+        guard !screens.isEmpty else { return proposedFrame }
+        let midX = proposedFrame.midX
+        let overlappingScreens = screens.filter { midX >= $0.frame.minX && midX <= $0.frame.maxX }
+        guard let highestScreen = (overlappingScreens.isEmpty ? screens : overlappingScreens).max(by: { $0.visibleFrame.maxY < $1.visibleFrame.maxY }) else {
+            return proposedFrame
+        }
+        let maxAllowedContainerTop = highestScreen.visibleFrame.maxY + outerResizeHalo
+        if proposedFrame.maxY > maxAllowedContainerTop {
+            var clamped = proposedFrame
+            clamped.origin.y = round(maxAllowedContainerTop - proposedFrame.height)
+            return clamped
+        }
+        return proposedFrame
+    }
 
     func viewportQuartzRect() -> CGRect {
         guard let win = window else { return .zero }
@@ -471,7 +718,15 @@ final class ContainerWindowController: NSWindowController, NSWindowDelegate, Con
         return ScreenCoordinateConverter.appKitToQuartz(vpAppKit)
     }
 
-    func wrapContainerAroundViewport(quartzRect: CGRect) {
+    func setViewportCutout(quartzRect: CGRect?) {
+        activeCutoutQuartzRect = quartzRect
+        layoutChromeSubviews()
+    }
+
+    func wrapContainerAroundViewport(quartzRect: CGRect, cutoutQuartzRect: CGRect?) {
+        let cutoutChanged = (activeCutoutQuartzRect != cutoutQuartzRect)
+        activeCutoutQuartzRect = cutoutQuartzRect
+
         let o = outerResizeHalo
         let sbW = currentSidebarWidth
         let containerQuartz = CGRect(
@@ -481,11 +736,19 @@ final class ContainerWindowController: NSWindowController, NSWindowDelegate, Con
             height: quartzRect.height + topBarHeight + borderThickness + 2 * o
         )
         let containerAppKit = ScreenCoordinateConverter.quartzToAppKit(containerQuartz)
-        setDirectContainerFrame(containerAppKit)
+        let didSetFrame = setDirectContainerFrameInternal(containerAppKit)
+        if !didSetFrame && cutoutChanged {
+            layoutChromeSubviews()
+        }
     }
 
     func setDirectContainerFrame(_ appKitFrame: CGRect) {
-        guard let win = window else { return }
+        _ = setDirectContainerFrameInternal(appKitFrame)
+    }
+
+    @discardableResult
+    private func setDirectContainerFrameInternal(_ appKitFrame: CGRect) -> Bool {
+        guard let win = window else { return false }
         if abs(win.frame.origin.x - appKitFrame.origin.x) > 0.5 ||
            abs(win.frame.origin.y - appKitFrame.origin.y) > 0.5 ||
            abs(win.frame.width - appKitFrame.width) > 0.5 ||
@@ -493,14 +756,19 @@ final class ContainerWindowController: NSWindowController, NSWindowDelegate, Con
             win.setFrame(appKitFrame, display: true)
             layoutChromeSubviews()
             positionPromptPanelIfNeeded()
+            return true
         }
+        return false
     }
 
     func updateViewportPresentation() {
-        layoutChromeSubviews()
         let useCutout = store.shouldUseTransparentViewportCutout
+        if !useCutout {
+            activeCutoutQuartzRect = nil
+        }
         rootView.isViewportCutoutActive = useCutout
         viewportOverlayHostingView.isHidden = useCutout
+        layoutChromeSubviews()
     }
 
     func updateAutoCapturePromptPresentation() {

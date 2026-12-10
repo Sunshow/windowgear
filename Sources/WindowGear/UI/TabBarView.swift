@@ -10,8 +10,14 @@ struct TabBarView: View {
     private let minTabWidth: CGFloat = 144
     private let maxTabWidth: CGFloat = 205
     private let tabSpacing: CGFloat = 6
-    private let reservedDragAndToolbarWidth: CGFloat = 216
     private let reservedOverflowControlsWidth: CGFloat = 144
+
+    private var reservedDragAndToolbarWidth: CGFloat {
+        guard store.activeWindow != nil && !store.isWindowPickerPresented else {
+            return 216
+        }
+        return store.activeWindowHasAspectMatteBars ? 336 : 278
+    }
 
     var body: some View {
         GeometryReader { proxy in
@@ -258,7 +264,56 @@ struct TabBarView: View {
 
     private var rightToolbarButtons: some View {
         HStack(spacing: 6) {
-            if store.activeWindow != nil && !store.isWindowPickerPresented {
+            if let active = store.activeWindow, !store.isWindowPickerPresented {
+                Button {
+                    store.toggleActiveWindowAspectRatioLock()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "aspectratio")
+                            .font(.system(size: 11, weight: .semibold))
+                        Text("等比")
+                            .font(.system(size: 11, weight: active.isAspectRatioLocked ? .semibold : .medium))
+                    }
+                    .foregroundStyle(active.isAspectRatioLocked ? .white : .white.opacity(0.80))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6)
+                            .fill(active.isAspectRatioLocked ? Color.accentColor.opacity(0.34) : Color.white.opacity(0.09))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6)
+                            .strokeBorder(active.isAspectRatioLocked ? Color.accentColor.opacity(0.78) : Color.clear, lineWidth: 1)
+                    )
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(
+                    active.isAspectRatioLocked
+                        ? "已锁定原始宽高比（防止远程串流画面文字变形，点击切换为自由铺满）"
+                        : "锁定窗口原始宽高比（防止远程串流/视频画面拉伸变形）"
+                )
+
+                if store.activeWindowHasAspectMatteBars {
+                    Button {
+                        store.snapContainerToActiveWindowAspectRatio()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.down.right.and.arrow.up.left")
+                                .font(.system(size: 10.5, weight: .medium))
+                            Text("贴合")
+                                .font(.system(size: 11, weight: .medium))
+                        }
+                        .foregroundStyle(.white.opacity(0.86))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(0.09)))
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("调整容器外框贴合当前窗口比例，消除四周留边")
+                }
+
                 Button {
                     store.realignActiveWindowAndFocus()
                 } label: {
@@ -295,6 +350,31 @@ struct TabBarView: View {
 
     // MARK: - Single Tab Item (Guaranteed Readable Min/Max Width)
 
+    private func tabContextActions(for window: ManagedWindow) -> [FirstMouseClickSurface.ContextAction] {
+        var actions: [FirstMouseClickSurface.ContextAction] = [
+            .init(window.isAspectRatioLocked ? "✓ 锁定原始比例（防串流变形）" : "锁定原始比例（防串流变形）") {
+                store.toggleAspectRatioLock(for: window.id)
+            }
+        ]
+        if window.isAspectRatioLocked {
+            actions.append(.init("容器贴合此窗口比例（消除留边）") {
+                store.snapContainerToWindowAspectRatio(window.id)
+            })
+        }
+        actions.append(contentsOf: [
+            .init("移出容器（恢复原位）") {
+                store.releaseWindow(window.id, activateReleased: true)
+            },
+            .init("重新对齐到容器") {
+                store.selectWindow(window.id, forceResize: true)
+            },
+            .init("关闭原应用窗口", isDestructive: true) {
+                store.closeUnderlyingApplicationWindow(window.id)
+            }
+        ])
+        return actions
+    }
+
     private func windowTabItem(_ window: ManagedWindow) -> some View {
         let isActive = (store.activeWindowID == window.id) && !store.isWindowPickerPresented
 
@@ -309,6 +389,12 @@ struct TabBarView: View {
                     .foregroundStyle(isActive ? .white : .white.opacity(0.78))
                     .lineLimit(1)
                     .truncationMode(.tail)
+
+                if window.isAspectRatioLocked {
+                    Image(systemName: "aspectratio")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(Color.cyan.opacity(isActive ? 0.92 : 0.68))
+                }
             }
             .padding(.leading, 10)
             .padding(.vertical, 7)
@@ -318,17 +404,7 @@ struct TabBarView: View {
                     onClick: {
                         store.selectWindow(window.id)
                     },
-                    contextActions: [
-                        .init("移出容器（恢复原位）") {
-                            store.releaseWindow(window.id, activateReleased: true)
-                        },
-                        .init("重新对齐到容器") {
-                            store.selectWindow(window.id, forceResize: true)
-                        },
-                        .init("关闭原应用窗口", isDestructive: true) {
-                            store.closeUnderlyingApplicationWindow(window.id)
-                        }
-                    ]
+                    contextActions: tabContextActions(for: window)
                 )
             )
 

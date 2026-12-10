@@ -9,11 +9,19 @@ struct ManagedWindow: Identifiable, Equatable, @unchecked Sendable {
     let appName: String
     var title: String
     var originalFrame: CGRect
+    var isRemoteStreamWindow: Bool
+    var isAspectRatioLocked: Bool
+    var preferredAspectRatio: CGFloat
     let axElement: AXUIElement
     let capturedAt: Date
 
     static func == (lhs: ManagedWindow, rhs: ManagedWindow) -> Bool {
-        lhs.id == rhs.id && lhs.title == rhs.title && lhs.originalFrame == rhs.originalFrame
+        lhs.id == rhs.id &&
+        lhs.title == rhs.title &&
+        lhs.originalFrame == rhs.originalFrame &&
+        lhs.isRemoteStreamWindow == rhs.isRemoteStreamWindow &&
+        lhs.isAspectRatioLocked == rhs.isAspectRatioLocked &&
+        abs(lhs.preferredAspectRatio - rhs.preferredAspectRatio) < 0.0001
     }
 }
 
@@ -23,6 +31,7 @@ struct AppGroup: Identifiable, @unchecked Sendable {
     let bundleIdentifier: String?
     let appName: String
     let icon: NSImage
+    let isRemoteStreamApp: Bool
     var windows: [ManagedWindow]
 }
 
@@ -35,6 +44,7 @@ struct DiscoveredWindow: Identifiable, @unchecked Sendable {
     let title: String
     let frame: CGRect
     let isMinimized: Bool
+    let isRemoteStreamWindow: Bool
     let axElement: AXUIElement
 }
 
@@ -43,6 +53,7 @@ struct DiscoveredAppSection: Identifiable, @unchecked Sendable {
     let pid: pid_t
     let appName: String
     let icon: NSImage
+    let isRemoteStreamApp: Bool
     let windows: [DiscoveredWindow]
 }
 

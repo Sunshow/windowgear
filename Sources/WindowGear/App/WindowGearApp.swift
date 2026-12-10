@@ -157,6 +157,15 @@ final class WindowGearAppDelegate: NSObject, NSApplicationDelegate {
         winMenu.addItem(nextTab)
 
         winMenu.addItem(NSMenuItem.separator())
+        let toggleAspect = NSMenuItem(title: "锁定/解锁当前窗口原始比例", action: #selector(menuToggleAspectLock), keyEquivalent: "")
+        toggleAspect.target = self
+        winMenu.addItem(toggleAspect)
+
+        let snapAspect = NSMenuItem(title: "容器贴合当前窗口原始比例", action: #selector(menuSnapContainerAspect), keyEquivalent: "")
+        snapAspect.target = self
+        winMenu.addItem(snapAspect)
+
+        winMenu.addItem(NSMenuItem.separator())
         let releaseAll = NSMenuItem(title: "释放全部窗口", action: #selector(menuReleaseAll), keyEquivalent: "")
         releaseAll.target = self
         winMenu.addItem(releaseAll)
@@ -205,6 +214,14 @@ final class WindowGearAppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func menuNextTab() {
         store.selectAdjacentTab(delta: 1)
+    }
+
+    @objc private func menuToggleAspectLock() {
+        store.toggleActiveWindowAspectRatioLock()
+    }
+
+    @objc private func menuSnapContainerAspect() {
+        store.snapContainerToActiveWindowAspectRatio()
     }
 
     @objc private func menuReleaseAll() {

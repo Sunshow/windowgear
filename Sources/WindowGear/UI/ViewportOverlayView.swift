@@ -22,6 +22,7 @@ struct ViewportOverlayView: View {
                 pid: section.pid,
                 appName: section.appName,
                 icon: section.icon,
+                isRemoteStreamApp: section.isRemoteStreamApp,
                 windows: matchingWindows
             )
         }
@@ -264,6 +265,15 @@ struct ViewportOverlayView: View {
                     .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(.white)
 
+                if section.isRemoteStreamApp {
+                    Text("远程串流")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(Color.cyan)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(Color.cyan.opacity(0.16)))
+                }
+
                 Text("\(section.windows.count) 个窗口")
                     .font(.system(size: 11))
                     .foregroundStyle(.white.opacity(0.5))
@@ -324,6 +334,15 @@ struct ViewportOverlayView: View {
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 1.5)
                                     .background(Capsule().fill(Color.orange.opacity(0.15)))
+                            }
+
+                            if win.isRemoteStreamWindow {
+                                Text("等比防变形")
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundStyle(Color.cyan)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1.5)
+                                    .background(Capsule().fill(Color.cyan.opacity(0.15)))
                             }
 
                             Spacer()
@@ -443,9 +462,19 @@ struct ViewportOverlayView: View {
                 .frame(width: 26, height: 26)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text(rule.appName)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.white)
+                HStack(spacing: 6) {
+                    Text(rule.appName)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.white)
+                    if RemoteStreamDetector.isOpenUUDockProxy(bundleIdentifier: rule.bundleIdentifier) {
+                        Text("远程")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(Color.cyan)
+                            .padding(.horizontal, 5.5)
+                            .padding(.vertical, 1.5)
+                            .background(Capsule().fill(Color.cyan.opacity(0.16)))
+                    }
+                }
                 Text(rule.bundleIdentifier ?? rule.id)
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(.white.opacity(0.42))

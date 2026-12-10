@@ -71,7 +71,7 @@ enum AccessibilityBridge {
     }
 
     static func appGroupID(bundleIdentifier: String?, pid: pid_t) -> String {
-        if let bundleID = bundleIdentifier, !bundleID.isEmpty {
+        if let bundleID = RemoteStreamDetector.normalizedBundleIdentifier(bundleIdentifier), !bundleID.isEmpty {
             return bundleID
         }
         return "pid:\(pid)"
@@ -221,7 +221,12 @@ enum AccessibilityBridge {
             }
 
             let appName = app.localizedName ?? app.bundleIdentifier ?? "App (\(pid))"
-            let groupID = appGroupID(bundleIdentifier: app.bundleIdentifier, pid: pid)
+            let normalizedBundleID = RemoteStreamDetector.normalizedBundleIdentifier(app.bundleIdentifier)
+            let isDockProxy = RemoteStreamDetector.isOpenUUDockProxy(
+                bundleIdentifier: app.bundleIdentifier,
+                bundleURL: app.bundleURL
+            )
+            let groupID = appGroupID(bundleIdentifier: normalizedBundleID, pid: pid)
             let icon = appIcon(for: app)
 
             var discovered: [DiscoveredWindow] = []
@@ -236,17 +241,24 @@ enum AccessibilityBridge {
 
                 let isMinimized = copyBool(winElem, attribute: kAXMinimizedAttribute as String) ?? false
                 let displayTitle = rawTitle.isEmpty ? "\(appName) 窗口 #\(index + 1)" : rawTitle
+                let isRemoteStream = RemoteStreamDetector.isRemoteStreamWindow(
+                    bundleIdentifier: app.bundleIdentifier,
+                    bundleURL: app.bundleURL,
+                    appName: appName,
+                    windowTitle: rawTitle
+                )
 
                 discovered.append(
                     DiscoveredWindow(
                         id: wid,
                         pid: pid,
                         appGroupID: groupID,
-                        bundleIdentifier: app.bundleIdentifier,
+                        bundleIdentifier: normalizedBundleID,
                         appName: appName,
                         title: displayTitle,
                         frame: frame,
                         isMinimized: isMinimized,
+                        isRemoteStreamWindow: isRemoteStream,
                         axElement: winElem
                     )
                 )
@@ -259,6 +271,7 @@ enum AccessibilityBridge {
                         pid: existing.pid,
                         appName: existing.appName,
                         icon: existing.icon,
+                        isRemoteStreamApp: existing.isRemoteStreamApp || isDockProxy,
                         windows: existing.windows + discovered
                     )
                     sectionsByGroup[groupID] = existing
@@ -269,6 +282,7 @@ enum AccessibilityBridge {
                         pid: pid,
                         appName: appName,
                         icon: icon,
+                        isRemoteStreamApp: isDockProxy,
                         windows: discovered
                     )
                 }
@@ -308,18 +322,26 @@ enum AccessibilityBridge {
             return nil
         }
         let appName = app.localizedName ?? app.bundleIdentifier ?? "App (\(pid))"
-        let groupID = appGroupID(bundleIdentifier: app.bundleIdentifier, pid: pid)
+        let normalizedBundleID = RemoteStreamDetector.normalizedBundleIdentifier(app.bundleIdentifier)
+        let groupID = appGroupID(bundleIdentifier: normalizedBundleID, pid: pid)
         let isMinimized = copyBool(winElem, attribute: kAXMinimizedAttribute as String) ?? false
+        let isRemoteStream = RemoteStreamDetector.isRemoteStreamWindow(
+            bundleIdentifier: app.bundleIdentifier,
+            bundleURL: app.bundleURL,
+            appName: appName,
+            windowTitle: rawTitle
+        )
 
         return DiscoveredWindow(
             id: wid,
             pid: pid,
             appGroupID: groupID,
-            bundleIdentifier: app.bundleIdentifier,
+            bundleIdentifier: normalizedBundleID,
             appName: appName,
             title: rawTitle.isEmpty ? appName : rawTitle,
             frame: frame,
             isMinimized: isMinimized,
+            isRemoteStreamWindow: isRemoteStream,
             axElement: winElem
         )
     }
