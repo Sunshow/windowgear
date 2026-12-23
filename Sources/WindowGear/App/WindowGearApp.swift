@@ -30,7 +30,9 @@ final class WindowGearAppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem?
     private var appMenuUpdateItem: NSMenuItem?
     private var statusMenuUpdateItem: NSMenuItem?
+    private var appearanceMenuItems: [(mode: AppearanceMode, item: NSMenuItem)] = []
     private var updateMenuCancellable: AnyCancellable?
+    private var appearanceMenuCancellable: AnyCancellable?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         if let iconURL = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
@@ -75,6 +77,34 @@ final class WindowGearAppDelegate: NSObject, NSApplicationDelegate {
                 self.appMenuUpdateItem?.title = label
                 self.statusMenuUpdateItem?.title = label
             }
+
+        appearanceMenuCancellable = store.$appearanceMode
+            .receive(on: RunLoop.main)
+            .sink { [weak self] currentMode in
+                guard let self else { return }
+                for entry in self.appearanceMenuItems {
+                    entry.item.state = (entry.mode == currentMode) ? .on : .off
+                }
+            }
+    }
+
+    private func makeAppearanceSubmenuItem() -> NSMenuItem {
+        let parentItem = NSMenuItem(title: "外观模式", action: nil, keyEquivalent: "")
+        let submenu = NSMenu(title: "外观模式")
+        for (index, mode) in AppearanceMode.allCases.enumerated() {
+            let item = NSMenuItem(
+                title: mode.menuTitle,
+                action: #selector(menuSelectAppearanceMode(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.tag = index
+            item.state = (store.appearanceMode == mode) ? .on : .off
+            submenu.addItem(item)
+            appearanceMenuItems.append((mode, item))
+        }
+        parentItem.submenu = submenu
+        return parentItem
     }
 
     // MARK: - Global Hotkeys
@@ -109,6 +139,7 @@ final class WindowGearAppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(withTitle: "添加窗口...", action: #selector(menuOpenWindowPicker), keyEquivalent: "")
         menu.addItem(withTitle: "逻辑分组管理...", action: #selector(menuOpenLogicalGroups), keyEquivalent: "")
         menu.addItem(withTitle: "自动收入规则设置...", action: #selector(menuOpenAutoCaptureRules), keyEquivalent: "")
+        menu.addItem(makeAppearanceSubmenuItem())
         let statusUpdItem = NSMenuItem(title: "检查更新...", action: #selector(menuCheckForUpdates), keyEquivalent: "")
         menu.addItem(statusUpdItem)
         statusMenuUpdateItem = statusUpdItem
@@ -157,6 +188,8 @@ final class WindowGearAppDelegate: NSObject, NSApplicationDelegate {
         checkUpdItem.target = self
         appMenu.addItem(checkUpdItem)
         appMenuUpdateItem = checkUpdItem
+
+        appMenu.addItem(makeAppearanceSubmenuItem())
 
         appMenu.addItem(NSMenuItem.separator())
         let releaseAndQuit = NSMenuItem(title: "释放全部窗口并退出", action: #selector(menuQuit), keyEquivalent: "q")
@@ -251,6 +284,12 @@ final class WindowGearAppDelegate: NSObject, NSApplicationDelegate {
     @objc private func menuOpenAboutPanel() {
         windowController.ensureContainerVisible()
         store.openAboutAndUpdatePanel(triggerCheck: false)
+    }
+
+    @objc private func menuSelectAppearanceMode(_ sender: NSMenuItem) {
+        let allModes = AppearanceMode.allCases
+        guard allModes.indices.contains(sender.tag) else { return }
+        store.appearanceMode = allModes[sender.tag]
     }
 
     @objc private func menuCheckForUpdates() {

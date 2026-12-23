@@ -124,7 +124,7 @@ struct FirstMouseClickSurface: NSViewRepresentable {
 
         private func buildMenu(from actions: [ContextAction]) -> NSMenu {
             let menu = NSMenu()
-            menu.appearance = NSAppearance(named: .darkAqua)
+            menu.appearance = self.effectiveAppearance
             for (idx, action) in actions.enumerated() {
                 if (action.isDestructive || action.hasSeparatorBefore) && idx > 0 {
                     menu.addItem(NSMenuItem.separator())

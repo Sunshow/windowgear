@@ -14,6 +14,7 @@ protocol ContainerWindowControlling: AnyObject {
     func setDirectContainerFrame(_ appKitFrame: CGRect)
     func updateViewportPresentation()
     func updateAutoCapturePromptPresentation()
+    func updateAppearance()
     func keepContainerFrontNonActivating()
     func orderContainerAbove(windowID: CGWindowID)
     func bringContainerToFront(activateApp: Bool)
@@ -27,6 +28,8 @@ extension ContainerWindowControlling {
     func wrapContainerAroundViewport(quartzRect: CGRect) {
         wrapContainerAroundViewport(quartzRect: quartzRect, cutoutQuartzRect: nil)
     }
+
+    func updateAppearance() {}
 }
 
 enum ViewportOverlayTab: String, CaseIterable {
@@ -73,11 +76,26 @@ final class WorkspaceStore: ObservableObject {
     @Published private(set) var discoveredSections: [DiscoveredAppSection] = []
     @Published private(set) var isScanningWindows: Bool = false
     @Published var statusMessage: String?
+    @Published var appearanceMode: AppearanceMode {
+        didSet {
+            guard oldValue != appearanceMode else { return }
+            if !isInMemoryPreview {
+                appearanceMode.save(to: appearanceDefaults)
+            }
+            applyAppearanceMode()
+        }
+    }
+    @Published private(set) var systemIsDark: Bool
 
     let autoCaptureStore: AutoCaptureRuleStore
     let logicalGroupStore: LogicalGroupStore
     private(set) var updateService: UpdateService!
     weak var containerController: ContainerWindowControlling?
+
+    private let isInMemoryPreview: Bool
+    private let appearanceDefaults: UserDefaults
+    private var distributedAppearanceObserver: NSObjectProtocol?
+    private var effectiveAppearanceCancellable: AnyCancellable?
 
     let selfPID: pid_t = ProcessInfo.processInfo.processIdentifier
     private var lastSelectedWindowByGroup: [String: CGWindowID] = [:]
@@ -110,6 +128,12 @@ final class WorkspaceStore: ObservableObject {
     private var isContainerMinimized: Bool = false
 
     init() {
+        self.isInMemoryPreview = false
+        self.appearanceDefaults = .standard
+        let initialMode = AppearanceMode.load(from: .standard)
+        self.appearanceMode = initialMode
+        NSApp?.appearance = initialMode.nsAppearance
+        self.systemIsDark = AppearanceMode.detectSystemIsDark()
         self.isAccessibilityTrusted = AccessibilityBridge.isTrusted(prompt: false)
         self.autoCaptureStore = AutoCaptureRuleStore()
         self.logicalGroupStore = LogicalGroupStore()
@@ -134,6 +158,7 @@ final class WorkspaceStore: ObservableObject {
         rebuildAppGroupsPreservingOrder()
         setupActiveWindowObserver()
         setupWorkspaceObservers()
+        setupAppearanceObservers()
         setupGlobalMouseMonitor()
         startTimers()
     }
@@ -151,8 +176,14 @@ final class WorkspaceStore: ObservableObject {
         overlayTab: ViewportOverlayTab,
         editorContext: LogicalGroupEditorContext? = nil,
         statusMessage: String? = nil,
-        previewUpdateStatus: UpdateStatus? = nil
+        previewUpdateStatus: UpdateStatus? = nil,
+        previewAppearanceMode: AppearanceMode = .dark
     ) {
+        let tempDefaults = UserDefaults(suiteName: "com.sunshow.windowgear.preview.\(UUID().uuidString)") ?? .standard
+        self.isInMemoryPreview = true
+        self.appearanceDefaults = tempDefaults
+        self.appearanceMode = previewAppearanceMode
+        self.systemIsDark = (previewAppearanceMode != .light)
         self.isAccessibilityTrusted = true
         self.autoCaptureStore = AutoCaptureRuleStore(previewRules: previewAutoCaptureRules)
         self.logicalGroupStore = LogicalGroupStore(previewGroups: previewLogicalGroups)
@@ -165,10 +196,9 @@ final class WorkspaceStore: ObservableObject {
         self.activeLogicalGroupEditor = editorContext
         self.statusMessage = statusMessage
 
-        let tempDefaults = UserDefaults(suiteName: "com.sunshow.windowgear.preview.\(UUID().uuidString)") ?? .standard
         let updater = UpdateService(
             dataDirectoryURL: FileManager.default.temporaryDirectory.appendingPathComponent("windowgear-preview"),
-            currentVersion: "0.2.0",
+            currentVersion: "0.2.1",
             userDefaults: tempDefaults,
             initialDelay: 0,
             periodicInterval: 0,
@@ -181,6 +211,55 @@ final class WorkspaceStore: ObservableObject {
     }
 
     // MARK: - Computed Properties
+
+    var effectiveIsDark: Bool {
+        appearanceMode.resolvedIsDark(systemIsDark: systemIsDark)
+    }
+
+    var theme: ThemePalette {
+        effectiveIsDark ? .dark : .light
+    }
+
+    func applyAppearanceMode() {
+        if !isInMemoryPreview {
+            NSApp?.appearance = appearanceMode.nsAppearance
+            systemIsDark = AppearanceMode.detectSystemIsDark()
+        } else {
+            systemIsDark = (appearanceMode != .light)
+        }
+        containerController?.updateAppearance()
+    }
+
+    func refreshSystemAppearance() {
+        guard !isInMemoryPreview else { return }
+        let detected = AppearanceMode.detectSystemIsDark()
+        if systemIsDark != detected {
+            systemIsDark = detected
+        }
+        if appearanceMode == .system {
+            containerController?.updateAppearance()
+        }
+    }
+
+    private func setupAppearanceObservers() {
+        distributedAppearanceObserver = DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("AppleInterfaceThemeChangedNotification"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refreshSystemAppearance()
+            }
+        }
+
+        if let app = NSApp {
+            effectiveAppearanceCancellable = app.publisher(for: \.effectiveAppearance)
+                .receive(on: RunLoop.main)
+                .sink { [weak self] _ in
+                    self?.refreshSystemAppearance()
+                }
+        }
+    }
 
     var allManagedWindows: [ManagedWindow] {
         appGroups.flatMap(\.windows)

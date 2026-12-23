@@ -4,6 +4,10 @@ import SwiftUI
 struct LogicalGroupsManagerView: View {
     @ObservedObject var store: WorkspaceStore
 
+    private var theme: ThemePalette {
+        store.theme
+    }
+
     var body: some View {
         if let editorContext = store.activeLogicalGroupEditor {
             LogicalGroupEditorSheetView(
@@ -23,7 +27,7 @@ struct LogicalGroupsManagerView: View {
             HStack(alignment: .center, spacing: 10) {
                 Text("支持按应用名、窗口标题、Bundle ID（前缀/包含/正则）自动跨应用或跨远端聚合窗口，也支持创建纯自由分组手动归类。")
                     .font(.system(size: 12))
-                    .foregroundStyle(.white.opacity(0.60))
+                    .foregroundStyle(theme.mutedText)
 
                 Spacer()
 
@@ -35,10 +39,10 @@ struct LogicalGroupsManagerView: View {
                         Text("新建自由分组")
                     }
                     .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.88))
+                    .foregroundStyle(theme.secondaryText)
                     .padding(.horizontal, 11)
                     .padding(.vertical, 6.5)
-                    .background(RoundedRectangle(cornerRadius: 7).fill(Color.white.opacity(0.09)))
+                    .background(RoundedRectangle(cornerRadius: 7).fill(theme.controlFill))
                 }
                 .buttonStyle(.plain)
 
@@ -50,7 +54,7 @@ struct LogicalGroupsManagerView: View {
                         Text("新建规则分组")
                     }
                     .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(theme.onAccentText)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 6.5)
                     .background(RoundedRectangle(cornerRadius: 7).fill(Color.accentColor))
@@ -63,15 +67,15 @@ struct LogicalGroupsManagerView: View {
                     Spacer()
                     Image(systemName: "square.stack.3d.up.badge.automatic")
                         .font(.system(size: 32))
-                        .foregroundStyle(.white.opacity(0.32))
+                        .foregroundStyle(theme.tertiaryText)
 
                     Text("暂未创建逻辑分组")
                         .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.75))
+                        .foregroundStyle(theme.secondaryText)
 
                     Text("你可以点击右上角「新建规则分组」直接编写前缀或正则规则（如应用名以 Antigravity 开头），\n也可以在「可收入窗口」列表或任意窗口标签上点击「智能建组…」一键自动推导规则并拉取同类窗口。")
                         .font(.system(size: 12))
-                        .foregroundStyle(.white.opacity(0.48))
+                        .foregroundStyle(theme.mutedText)
                         .multilineTextAlignment(.center)
                         .lineSpacing(3)
                         .frame(maxWidth: 560)
@@ -85,7 +89,7 @@ struct LogicalGroupsManagerView: View {
                                 Text("新建规则 / 正则分组")
                             }
                             .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(.white)
+                            .foregroundStyle(theme.onAccentText)
                             .padding(.horizontal, 14)
                             .padding(.vertical, 8)
                             .background(RoundedRectangle(cornerRadius: 8).fill(Color.accentColor))
@@ -100,10 +104,10 @@ struct LogicalGroupsManagerView: View {
                                 Text("从打开的窗口智能建组")
                             }
                             .font(.system(size: 12.5, weight: .medium))
-                            .foregroundStyle(.white.opacity(0.85))
+                            .foregroundStyle(theme.secondaryText)
                             .padding(.horizontal, 14)
                             .padding(.vertical, 8)
-                            .background(RoundedRectangle(cornerRadius: 8).fill(Color.white.opacity(0.09)))
+                            .background(RoundedRectangle(cornerRadius: 8).fill(theme.controlFill))
                         }
                         .buttonStyle(.plain)
                     }
@@ -131,12 +135,12 @@ struct LogicalGroupsManagerView: View {
         let symbolName = (group.iconSymbol == LogicalGroupDefinition.autoIconSymbol)
             ? "square.stack.3d.up.fill"
             : group.iconSymbol
-        let iconFg: Color = group.isEnabled ? Color.accentColor : Color.white.opacity(0.42)
+        let iconFg: Color = group.isEnabled ? Color.accentColor : theme.tertiaryText
 
         return HStack(spacing: 12) {
             ZStack {
                 RoundedRectangle(cornerRadius: 8)
-                    .fill(Color.accentColor.opacity(group.isEnabled ? 0.22 : 0.08))
+                    .fill(Color.accentColor.opacity(group.isEnabled ? (theme.isDark ? 0.22 : 0.14) : 0.08))
                     .frame(width: 34, height: 34)
                 Image(systemName: symbolName)
                     .font(.system(size: 15, weight: .semibold))
@@ -153,17 +157,18 @@ struct LogicalGroupsManagerView: View {
         .padding(.vertical, 11)
         .background(
             RoundedRectangle(cornerRadius: 10)
-                .fill(Color.white.opacity(0.04))
+                .fill(theme.cardBackground)
                 .overlay(
                     RoundedRectangle(cornerRadius: 10)
-                        .strokeBorder(Color.white.opacity(0.08), lineWidth: 1)
+                        .strokeBorder(theme.cardBorder, lineWidth: 1)
                 )
         )
     }
 
     private func logicalGroupRowInfo(group: LogicalGroupDefinition, currentMemberCount: Int) -> some View {
-        let titleColor: Color = group.isEnabled ? Color.white : Color.white.opacity(0.55)
-        let badgeTint: Color = group.isManualOnlyGroup ? Color.orange : Color.cyan
+        let titleColor: Color = group.isEnabled ? theme.primaryText : theme.mutedText
+        let badgeTint: Color = group.isManualOnlyGroup ? theme.warningAccent : theme.infoAccent
+        let badgeFill: Color = group.isManualOnlyGroup ? theme.warningBadgeFill : theme.infoBadgeFill
 
         return VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 7) {
@@ -176,16 +181,16 @@ struct LogicalGroupsManagerView: View {
                     .foregroundStyle(badgeTint)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 1.5)
-                    .background(Capsule().fill(badgeTint.opacity(0.15)))
+                    .background(Capsule().fill(badgeFill))
 
                 Text("组内 \(currentMemberCount) 个窗口")
                     .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(Color.white.opacity(0.58))
+                    .foregroundStyle(theme.mutedText)
             }
 
             Text(group.ruleSummaryDescription)
                 .font(.system(size: 11.5))
-                .foregroundStyle(Color.white.opacity(0.50))
+                .foregroundStyle(theme.mutedText)
                 .lineLimit(1)
                 .truncationMode(.tail)
         }
@@ -200,9 +205,9 @@ struct LogicalGroupsManagerView: View {
                 } label: {
                     Image(systemName: "chevron.up")
                         .font(.system(size: 10.5, weight: .bold))
-                        .foregroundStyle(Color.white.opacity(index > 0 ? 0.72 : 0.22))
+                        .foregroundStyle(index > 0 ? theme.secondaryText : theme.disabledText)
                         .frame(width: 24, height: 26)
-                        .background(RoundedRectangle(cornerRadius: 5).fill(Color.white.opacity(0.06)))
+                        .background(RoundedRectangle(cornerRadius: 5).fill(theme.controlFill))
                 }
                 .buttonStyle(.plain)
                 .disabled(index == 0)
@@ -213,9 +218,9 @@ struct LogicalGroupsManagerView: View {
                 } label: {
                     Image(systemName: "chevron.down")
                         .font(.system(size: 10.5, weight: .bold))
-                        .foregroundStyle(Color.white.opacity(index < totalCount - 1 ? 0.72 : 0.22))
+                        .foregroundStyle(index < totalCount - 1 ? theme.secondaryText : theme.disabledText)
                         .frame(width: 24, height: 26)
-                        .background(RoundedRectangle(cornerRadius: 5).fill(Color.white.opacity(0.06)))
+                        .background(RoundedRectangle(cornerRadius: 5).fill(theme.controlFill))
                 }
                 .buttonStyle(.plain)
                 .disabled(index >= totalCount - 1)
@@ -224,8 +229,8 @@ struct LogicalGroupsManagerView: View {
         }
 
         if !group.isManualOnlyGroup {
-            let autoFg: Color = group.autoCaptureMatchedWindows ? Color.green : Color.white.opacity(0.65)
-            let autoBg: Color = group.autoCaptureMatchedWindows ? Color.green.opacity(0.15) : Color.white.opacity(0.07)
+            let autoFg: Color = group.autoCaptureMatchedWindows ? theme.successAccent : theme.mutedText
+            let autoBg: Color = group.autoCaptureMatchedWindows ? theme.successBadgeFill : theme.controlFill
 
             Button {
                 store.toggleLogicalGroupAutoCapture(group.id)
@@ -253,10 +258,10 @@ struct LogicalGroupsManagerView: View {
                     Text("拉取")
                         .font(.system(size: 11, weight: .medium))
                 }
-                .foregroundStyle(Color.white.opacity(0.85))
+                .foregroundStyle(theme.secondaryText)
                 .padding(.horizontal, 9)
                 .padding(.vertical, 5)
-                .background(RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(0.08)))
+                .background(RoundedRectangle(cornerRadius: 6).fill(theme.controlFill))
             }
             .buttonStyle(.plain)
             .help("立即扫描并拉取当前打开的符合此分组规则的外部窗口")
@@ -267,10 +272,10 @@ struct LogicalGroupsManagerView: View {
         } label: {
             Text("编辑")
                 .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(Color.white.opacity(0.88))
+                .foregroundStyle(theme.secondaryText)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
-                .background(RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(0.09)))
+                .background(RoundedRectangle(cornerRadius: 6).fill(theme.controlFill))
         }
         .buttonStyle(.plain)
 
@@ -279,9 +284,9 @@ struct LogicalGroupsManagerView: View {
         } label: {
             Image(systemName: "trash")
                 .font(.system(size: 12))
-                .foregroundStyle(Color.white.opacity(0.52))
+                .foregroundStyle(theme.mutedText)
                 .frame(width: 28, height: 28)
-                .background(RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(0.06)))
+                .background(RoundedRectangle(cornerRadius: 6).fill(theme.controlFill))
         }
         .buttonStyle(.plain)
         .help("解散逻辑分组（已收入窗口不会关闭，会自动回退默认应用分组）")
@@ -297,6 +302,10 @@ private struct LogicalGroupEditorSheetView: View {
     @State private var draft: LogicalGroupDefinition
     @State private var isManualMode: Bool
     @State private var selectedSuggestionID: String?
+
+    private var theme: ThemePalette {
+        store.theme
+    }
 
     init(store: WorkspaceStore, initialContext: LogicalGroupEditorContext) {
         self.store = store
@@ -365,7 +374,7 @@ private struct LogicalGroupEditorSheetView: View {
                         .foregroundStyle(Color.accentColor)
                     Text(headerTitle)
                         .font(.system(size: 15, weight: .bold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(theme.primaryText)
                 }
 
                 Spacer()
@@ -375,10 +384,10 @@ private struct LogicalGroupEditorSheetView: View {
                 } label: {
                     Text("取消")
                         .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.80))
+                        .foregroundStyle(theme.secondaryText)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 6)
-                        .background(RoundedRectangle(cornerRadius: 7).fill(Color.white.opacity(0.08)))
+                        .background(RoundedRectangle(cornerRadius: 7).fill(theme.controlFill))
                 }
                 .buttonStyle(.plain)
 
@@ -387,12 +396,12 @@ private struct LogicalGroupEditorSheetView: View {
                 } label: {
                     Text(saveButtonLabel)
                         .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(canSave ? theme.onAccentText : theme.mutedText)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 6)
                         .background(
                             RoundedRectangle(cornerRadius: 7)
-                                .fill(canSave ? Color.accentColor : Color.white.opacity(0.15))
+                                .fill(canSave ? Color.accentColor : theme.elevatedControlFill)
                         )
                 }
                 .buttonStyle(.plain)
@@ -453,7 +462,7 @@ private struct LogicalGroupEditorSheetView: View {
 
             Text("智能推导规则（点击一键套用，下方可继续修改条件或改写正则）：")
                 .font(.system(size: 11.5, weight: .semibold))
-                .foregroundStyle(Color.white.opacity(0.75))
+                .foregroundStyle(theme.secondaryText)
                 .padding(.top, 2)
 
             VStack(spacing: 6) {
@@ -465,10 +474,10 @@ private struct LogicalGroupEditorSheetView: View {
         .padding(12)
         .background(
             RoundedRectangle(cornerRadius: 10)
-                .fill(Color.white.opacity(0.04))
+                .fill(theme.cardBackground)
                 .overlay(
                     RoundedRectangle(cornerRadius: 10)
-                        .strokeBorder(Color.white.opacity(0.08), lineWidth: 1)
+                        .strokeBorder(theme.cardBorder, lineWidth: 1)
                 )
         )
     }
@@ -477,18 +486,18 @@ private struct LogicalGroupEditorSheetView: View {
         HStack(spacing: 6) {
             Text("样本窗口：")
                 .font(.system(size: 11.5, weight: .semibold))
-                .foregroundStyle(Color.white.opacity(0.60))
+                .foregroundStyle(theme.mutedText)
             Text("\(sample.appName) — \(sample.windowTitle)")
                 .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(Color.white.opacity(0.90))
+                .foregroundStyle(theme.primaryText)
                 .lineLimit(1)
             if sample.isRemoteStreamWindow {
                 Text("远程串流")
                     .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(Color.cyan)
+                    .foregroundStyle(theme.infoAccent)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 1)
-                    .background(Capsule().fill(Color.cyan.opacity(0.16)))
+                    .background(Capsule().fill(theme.infoBadgeFill))
             }
         }
     }
@@ -498,7 +507,7 @@ private struct LogicalGroupEditorSheetView: View {
             HStack(spacing: 6) {
                 Text("直接归入已有分组：")
                     .font(.system(size: 11.5))
-                    .foregroundStyle(Color.white.opacity(0.58))
+                    .foregroundStyle(theme.mutedText)
 
                 ForEach(targets) { target in
                     Button {
@@ -511,12 +520,12 @@ private struct LogicalGroupEditorSheetView: View {
                                 .font(.system(size: 11.5, weight: .medium))
                             Text("(\(target.windows.count))")
                                 .font(.system(size: 10.5))
-                                .foregroundStyle(Color.white.opacity(0.55))
+                                .foregroundStyle(theme.mutedText)
                         }
-                        .foregroundStyle(Color.white.opacity(0.90))
+                        .foregroundStyle(theme.primaryText)
                         .padding(.horizontal, 9)
                         .padding(.vertical, 4.5)
-                        .background(RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(0.09)))
+                        .background(RoundedRectangle(cornerRadius: 6).fill(theme.controlFill))
                     }
                     .buttonStyle(.plain)
                 }
@@ -527,11 +536,11 @@ private struct LogicalGroupEditorSheetView: View {
     private func smartSuggestionCardRow(_ suggestion: SmartGroupSuggestion) -> some View {
         let isSelected = (selectedSuggestionID == suggestion.id)
         let hitCount = suggestion.matchedWindowIDs.count
-        let checkColor: Color = isSelected ? Color.accentColor : Color.white.opacity(0.38)
-        let badgeFg: Color = hitCount > 1 ? Color.green : Color.white.opacity(0.72)
-        let badgeBg: Color = hitCount > 1 ? Color.green.opacity(0.16) : Color.white.opacity(0.08)
-        let rowBg: Color = isSelected ? Color.accentColor.opacity(0.18) : Color.white.opacity(0.04)
-        let rowBorder: Color = isSelected ? Color.accentColor.opacity(0.70) : Color.white.opacity(0.07)
+        let checkColor: Color = isSelected ? Color.accentColor : theme.tertiaryText
+        let badgeFg: Color = hitCount > 1 ? theme.successAccent : theme.secondaryText
+        let badgeBg: Color = hitCount > 1 ? theme.successBadgeFill : theme.controlFill
+        let rowBg: Color = isSelected ? theme.accentTintFill : theme.subtleRowFill
+        let rowBorder: Color = isSelected ? Color.accentColor.opacity(0.65) : theme.cardBorder
 
         return Button {
             applySuggestion(suggestion)
@@ -544,10 +553,10 @@ private struct LogicalGroupEditorSheetView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(suggestion.title)
                         .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(Color.white)
+                        .foregroundStyle(theme.primaryText)
                     Text(suggestion.subtitle)
                         .font(.system(size: 11))
-                        .foregroundStyle(Color.white.opacity(0.52))
+                        .foregroundStyle(theme.mutedText)
                 }
 
                 Spacer()
@@ -602,21 +611,21 @@ private struct LogicalGroupEditorSheetView: View {
             HStack(spacing: 12) {
                 Text("分组名称")
                     .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.82))
+                    .foregroundStyle(theme.secondaryText)
                     .frame(width: 68, alignment: .leading)
 
                 TextField("例如：Antigravity (远程) 或 Seller 项目", text: $draft.name)
                     .textFieldStyle(.plain)
                     .font(.system(size: 13))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(theme.primaryText)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6.5)
                     .background(
                         RoundedRectangle(cornerRadius: 7)
-                            .fill(Color.white.opacity(0.07))
+                            .fill(theme.inputBackground)
                             .overlay(
                                 RoundedRectangle(cornerRadius: 7)
-                                    .strokeBorder(Color.white.opacity(0.12), lineWidth: 1)
+                                    .strokeBorder(theme.inputBorder, lineWidth: 1)
                             )
                     )
             }
@@ -624,7 +633,7 @@ private struct LogicalGroupEditorSheetView: View {
             HStack(spacing: 12) {
                 Text("分组图标")
                     .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.82))
+                    .foregroundStyle(theme.secondaryText)
                     .frame(width: 68, alignment: .leading)
 
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -639,10 +648,10 @@ private struct LogicalGroupEditorSheetView: View {
         .padding(12)
         .background(
             RoundedRectangle(cornerRadius: 10)
-                .fill(Color.white.opacity(0.04))
+                .fill(theme.cardBackground)
                 .overlay(
                     RoundedRectangle(cornerRadius: 10)
-                        .strokeBorder(Color.white.opacity(0.08), lineWidth: 1)
+                        .strokeBorder(theme.cardBorder, lineWidth: 1)
                 )
         )
     }
@@ -650,8 +659,8 @@ private struct LogicalGroupEditorSheetView: View {
     private func iconPresetButton(symbol sym: String) -> some View {
         let isSelected = (draft.iconSymbol == sym)
         let isAuto = (sym == LogicalGroupDefinition.autoIconSymbol)
-        let fgColor: Color = isSelected ? .white : Color.white.opacity(0.70)
-        let bgColor: Color = isSelected ? .accentColor : Color.white.opacity(0.07)
+        let fgColor: Color = isSelected ? theme.onAccentText : theme.secondaryText
+        let bgColor: Color = isSelected ? .accentColor : theme.controlFill
         let hPadding: CGFloat = isAuto ? 9 : 8
 
         return Button {
@@ -686,7 +695,7 @@ private struct LogicalGroupEditorSheetView: View {
             HStack(spacing: 8) {
                 Text("归组方式")
                     .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.82))
+                    .foregroundStyle(theme.secondaryText)
                     .frame(width: 68, alignment: .leading)
 
                 modePill(title: "规则 / 正则自动匹配", selected: !isManualMode) {
@@ -708,16 +717,16 @@ private struct LogicalGroupEditorSheetView: View {
             if isManualMode {
                 Text("自由分组不会按规则自动吸纳窗口；你可以随时通过右键任意窗口标签、侧边栏分组或从「可收入窗口」把任意窗口放入此分组。")
                     .font(.system(size: 11.5))
-                    .foregroundStyle(.white.opacity(0.55))
+                    .foregroundStyle(theme.mutedText)
                     .padding(.top, 2)
             } else {
-                Divider().overlay(Color.white.opacity(0.08))
+                Divider().overlay(theme.divider)
 
                 // Scope selector
                 HStack(spacing: 8) {
                     Text("窗口来源")
                         .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.75))
+                        .foregroundStyle(theme.secondaryText)
                         .frame(width: 68, alignment: .leading)
 
                     ForEach(LogicalGroupSourceScope.allCases, id: \.self) { scope in
@@ -733,7 +742,7 @@ private struct LogicalGroupEditorSheetView: View {
                     HStack(spacing: 8) {
                         Text("组合逻辑")
                             .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(.white.opacity(0.75))
+                            .foregroundStyle(theme.secondaryText)
                             .frame(width: 68, alignment: .leading)
 
                         ForEach(LogicalGroupRuleCombinator.allCases, id: \.self) { comb in
@@ -768,23 +777,23 @@ private struct LogicalGroupEditorSheetView: View {
                         .foregroundStyle(Color.accentColor)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 5)
-                        .background(RoundedRectangle(cornerRadius: 6).fill(Color.accentColor.opacity(0.14)))
+                        .background(RoundedRectangle(cornerRadius: 6).fill(theme.accentTintFill))
                     }
                     .buttonStyle(.plain)
 
                     Spacer()
                 }
 
-                Divider().overlay(Color.white.opacity(0.08))
+                Divider().overlay(theme.divider)
 
                 HStack(spacing: 12) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("自动收入匹配窗口")
                             .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(.white)
+                            .foregroundStyle(theme.primaryText)
                         Text("开启后，保存时立即把当前打开的匹配窗口拉入此分组，后续启动或新打开的匹配窗口也会自动收入此组。")
                             .font(.system(size: 11))
-                            .foregroundStyle(.white.opacity(0.55))
+                            .foregroundStyle(theme.mutedText)
                     }
 
                     Spacer()
@@ -798,10 +807,10 @@ private struct LogicalGroupEditorSheetView: View {
         .padding(12)
         .background(
             RoundedRectangle(cornerRadius: 10)
-                .fill(Color.white.opacity(0.04))
+                .fill(theme.cardBackground)
                 .overlay(
                     RoundedRectangle(cornerRadius: 10)
-                        .strokeBorder(Color.white.opacity(0.08), lineWidth: 1)
+                        .strokeBorder(theme.cardBorder, lineWidth: 1)
                 )
         )
     }
@@ -814,17 +823,17 @@ private struct LogicalGroupEditorSheetView: View {
             HStack {
                 Image(systemName: "eye.fill")
                     .font(.system(size: 11.5))
-                    .foregroundStyle(Color.cyan)
+                    .foregroundStyle(theme.infoAccent)
                 Text("实时命中预览（当前已打开窗口中匹配 \(matches.count) 个）")
                     .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.85))
+                    .foregroundStyle(theme.secondaryText)
                 Spacer()
             }
 
             if matches.isEmpty {
                 Text(isManualMode ? "保存后可随时右键任意窗口移入此自由分组。" : "当前打开的窗口中暂无命中项；保存后一旦出现符合规则的窗口将按设置自动归入。")
                     .font(.system(size: 11.5))
-                    .foregroundStyle(.white.opacity(0.45))
+                    .foregroundStyle(theme.mutedText)
                     .padding(.vertical, 4)
             } else {
                 VStack(spacing: 5) {
@@ -832,24 +841,24 @@ private struct LogicalGroupEditorSheetView: View {
                         HStack(spacing: 8) {
                             Image(systemName: "macwindow")
                                 .font(.system(size: 11))
-                                .foregroundStyle(.white.opacity(0.50))
+                                .foregroundStyle(theme.mutedText)
 
                             Text(item.appName)
                                 .font(.system(size: 11.5, weight: .semibold))
-                                .foregroundStyle(.white.opacity(0.88))
+                                .foregroundStyle(theme.primaryText)
 
                             if item.isRemoteStreamWindow {
                                 Text("远程")
                                     .font(.system(size: 9.5, weight: .semibold))
-                                    .foregroundStyle(Color.cyan)
+                                    .foregroundStyle(theme.infoAccent)
                                     .padding(.horizontal, 5)
                                     .padding(.vertical, 1)
-                                    .background(Capsule().fill(Color.cyan.opacity(0.15)))
+                                    .background(Capsule().fill(theme.infoBadgeFill))
                             }
 
                             Text(item.windowTitle)
                                 .font(.system(size: 11.5))
-                                .foregroundStyle(.white.opacity(0.68))
+                                .foregroundStyle(theme.secondaryText)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
 
@@ -857,11 +866,11 @@ private struct LogicalGroupEditorSheetView: View {
 
                             Text(item.isAlreadyManaged ? "已在容器中（将自动归入）" : (isManualMode || draft.autoCaptureMatchedWindows ? "将自动拉入容器" : "收入后自动归组"))
                                 .font(.system(size: 10.5, weight: .medium))
-                                .foregroundStyle(item.isAlreadyManaged ? Color.accentColor : Color.green)
+                                .foregroundStyle(item.isAlreadyManaged ? Color.accentColor : theme.successAccent)
                         }
                         .padding(.horizontal, 10)
                         .padding(.vertical, 6)
-                        .background(RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(0.04)))
+                        .background(RoundedRectangle(cornerRadius: 6).fill(theme.subtleRowFill))
                     }
                 }
             }
@@ -869,19 +878,19 @@ private struct LogicalGroupEditorSheetView: View {
         .padding(12)
         .background(
             RoundedRectangle(cornerRadius: 10)
-                .fill(Color.white.opacity(0.03))
+                .fill(theme.secondaryCardBackground)
                 .overlay(
                     RoundedRectangle(cornerRadius: 10)
-                        .strokeBorder(Color.white.opacity(0.07), lineWidth: 1)
+                        .strokeBorder(theme.secondaryCardBorder, lineWidth: 1)
                 )
         )
     }
 
     private func conditionEditorRow(condition: Binding<LogicalGroupCondition>) -> some View {
         let val = condition.wrappedValue
-        let borderColor: Color = val.regexValidationError != nil ? Color.red.opacity(0.75) : Color.white.opacity(0.12)
-        let caseFg: Color = val.caseSensitive ? Color.white : Color.white.opacity(0.45)
-        let caseBg: Color = val.caseSensitive ? Color.accentColor.opacity(0.55) : Color.white.opacity(0.06)
+        let borderColor: Color = val.regexValidationError != nil ? theme.dangerAccent : theme.inputBorder
+        let caseFg: Color = val.caseSensitive ? theme.onAccentText : theme.mutedText
+        let caseBg: Color = val.caseSensitive ? Color.accentColor.opacity(theme.isDark ? 0.65 : 0.85) : theme.controlFill
 
         return VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 8) {
@@ -914,12 +923,12 @@ private struct LogicalGroupEditorSheetView: View {
                 TextField(val.field.placeholder, text: condition.pattern)
                     .textFieldStyle(.plain)
                     .font(.system(size: 12.5, design: val.op == .regex ? .monospaced : .default))
-                    .foregroundStyle(Color.white)
+                    .foregroundStyle(theme.primaryText)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
                     .background(
                         RoundedRectangle(cornerRadius: 6)
-                            .fill(Color.white.opacity(0.07))
+                            .fill(theme.inputBackground)
                             .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(borderColor, lineWidth: 1))
                     )
                     .onChange(of: val.pattern) { _, _ in
@@ -947,7 +956,7 @@ private struct LogicalGroupEditorSheetView: View {
                     } label: {
                         Image(systemName: "minus.circle.fill")
                             .font(.system(size: 14))
-                            .foregroundStyle(Color.white.opacity(0.45))
+                            .foregroundStyle(theme.tertiaryText)
                     }
                     .buttonStyle(.plain)
                     .help("移除此条件")
@@ -957,7 +966,7 @@ private struct LogicalGroupEditorSheetView: View {
             if let regexErr = val.regexValidationError {
                 Text("正则表达式语法有误：\(regexErr)")
                     .font(.system(size: 11))
-                    .foregroundStyle(Color.red.opacity(0.9))
+                    .foregroundStyle(theme.dangerAccent)
                     .padding(.leading, 4)
             }
         }
@@ -969,12 +978,12 @@ private struct LogicalGroupEditorSheetView: View {
         Button(action: action) {
             Text(title)
                 .font(.system(size: 11.5, weight: selected ? .semibold : .regular))
-                .foregroundStyle(selected ? .white : .white.opacity(0.68))
+                .foregroundStyle(selected ? theme.onAccentText : theme.secondaryText)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
                 .background(
                     RoundedRectangle(cornerRadius: 6)
-                        .fill(selected ? Color.accentColor : Color.white.opacity(0.07))
+                        .fill(selected ? Color.accentColor : theme.controlFill)
                 )
         }
         .buttonStyle(.plain)
@@ -988,15 +997,15 @@ private struct LogicalGroupEditorSheetView: View {
             Spacer(minLength: 2)
             Image(systemName: "chevron.up.chevron.down")
                 .font(.system(size: 9.5, weight: .semibold))
-                .foregroundStyle(.white.opacity(0.55))
+                .foregroundStyle(theme.mutedText)
         }
-        .foregroundStyle(.white.opacity(0.90))
+        .foregroundStyle(theme.primaryText)
         .padding(.horizontal, 9)
         .padding(.vertical, 6)
         .frame(width: width)
         .background(
             RoundedRectangle(cornerRadius: 6)
-                .fill(Color.white.opacity(0.09))
+                .fill(theme.controlFill)
         )
     }
 

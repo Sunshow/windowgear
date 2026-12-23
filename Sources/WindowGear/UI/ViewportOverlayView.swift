@@ -6,6 +6,10 @@ struct ViewportOverlayView: View {
     @ObservedObject var store: WorkspaceStore
     @State private var searchQuery: String = ""
 
+    private var theme: ThemePalette {
+        store.theme
+    }
+
     private var filteredSections: [DiscoveredAppSection] {
         let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return store.discoveredSections }
@@ -30,7 +34,7 @@ struct ViewportOverlayView: View {
 
     var body: some View {
         ZStack {
-            Color(nsColor: NSColor(calibratedRed: 0.09, green: 0.10, blue: 0.12, alpha: 0.98))
+            theme.overlayBackground
 
             if !store.isAccessibilityTrusted && store.overlayTab != .aboutAndUpdate {
                 permissionOnboardingCard
@@ -39,7 +43,7 @@ struct ViewportOverlayView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .environment(\.colorScheme, .dark)
+        .environment(\.colorScheme, theme.colorScheme)
     }
 
     // MARK: - Accessibility Permission Guide
@@ -48,15 +52,15 @@ struct ViewportOverlayView: View {
         VStack(spacing: 18) {
             Image(systemName: "hand.raised.shield.fill")
                 .font(.system(size: 42))
-                .foregroundStyle(Color.orange)
+                .foregroundStyle(theme.warningAccent)
 
             Text("需要授予「辅助功能」权限")
                 .font(.system(size: 20, weight: .bold))
-                .foregroundStyle(.white)
+                .foregroundStyle(theme.primaryText)
 
             Text("WindowGear 通过 macOS 官方 Accessibility API 读取窗口列表、同步容器内窗口位置并在退出时恢复窗口原位。\n无需关闭 SIP，也不会截取你的屏幕内容。")
                 .font(.system(size: 13))
-                .foregroundStyle(.white.opacity(0.72))
+                .foregroundStyle(theme.secondaryText)
                 .multilineTextAlignment(.center)
                 .lineSpacing(4)
                 .frame(maxWidth: 480)
@@ -72,23 +76,23 @@ struct ViewportOverlayView: View {
                 .padding(.horizontal, 18)
                 .padding(.vertical, 10)
                 .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 8))
-                .foregroundStyle(.white)
+                .foregroundStyle(theme.onAccentText)
             }
             .buttonStyle(.plain)
 
             Text("在「系统设置 → 隐私与安全性 → 辅助功能」中勾选 WindowGear 后，此界面会自动解锁。")
                 .font(.system(size: 11.5))
-                .foregroundStyle(.white.opacity(0.48))
+                .foregroundStyle(theme.mutedText)
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 460)
         }
         .padding(32)
         .background(
             RoundedRectangle(cornerRadius: 16)
-                .fill(Color.white.opacity(0.05))
+                .fill(theme.cardBackground)
                 .overlay(
                     RoundedRectangle(cornerRadius: 16)
-                        .strokeBorder(Color.white.opacity(0.10), lineWidth: 1)
+                        .strokeBorder(theme.cardBorder, lineWidth: 1)
                 )
         )
     }
@@ -118,7 +122,7 @@ struct ViewportOverlayView: View {
                     )
                 }
                 .padding(4)
-                .background(RoundedRectangle(cornerRadius: 9).fill(Color.white.opacity(0.06)))
+                .background(RoundedRectangle(cornerRadius: 9).fill(theme.segmentedTrackFill))
 
                 Spacer()
 
@@ -131,10 +135,10 @@ struct ViewportOverlayView: View {
                             Text("刷新列表")
                         }
                         .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.85))
+                        .foregroundStyle(theme.secondaryText)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 7)
-                        .background(RoundedRectangle(cornerRadius: 7).fill(Color.white.opacity(0.09)))
+                        .background(RoundedRectangle(cornerRadius: 7).fill(theme.controlFill))
                     }
                     .buttonStyle(.plain)
                 }
@@ -148,10 +152,10 @@ struct ViewportOverlayView: View {
                             Text("返回窗口")
                         }
                         .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(theme.primaryText)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 7)
-                        .background(RoundedRectangle(cornerRadius: 7).fill(Color.white.opacity(0.15)))
+                        .background(RoundedRectangle(cornerRadius: 7).fill(theme.elevatedControlFill))
                     }
                     .buttonStyle(.plain)
                 }
@@ -189,10 +193,10 @@ struct ViewportOverlayView: View {
                         .font(.system(size: 10.5, weight: .bold))
                         .padding(.horizontal, 5.5)
                         .padding(.vertical, 1)
-                        .background(Capsule().fill(isSelected ? Color.white.opacity(0.25) : Color.white.opacity(0.12)))
+                        .background(Capsule().fill(isSelected ? Color.white.opacity(0.25) : theme.neutralBadgeFill))
                 }
             }
-            .foregroundStyle(isSelected ? .white : .white.opacity(0.65))
+            .foregroundStyle(isSelected ? theme.onAccentText : theme.mutedText)
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
             .background(
@@ -210,21 +214,21 @@ struct ViewportOverlayView: View {
         VStack(alignment: .leading, spacing: 12) {
             Text("点击任意窗口即可放入当前容器；也可以在任意软件中按 ⌃⌥⌘G 直接把当前焦点窗口收入容器，⌃⌥⌘R 移出容器。")
                 .font(.system(size: 12))
-                .foregroundStyle(.white.opacity(0.58))
+                .foregroundStyle(theme.mutedText)
 
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
-                    .foregroundStyle(.white.opacity(0.45))
+                    .foregroundStyle(theme.tertiaryText)
                 TextField("搜索应用名或窗口标题（如 IDEA、Chrome、DataGrip、Terminal）...", text: $searchQuery)
                     .textFieldStyle(.plain)
                     .font(.system(size: 13))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(theme.primaryText)
                 if !searchQuery.isEmpty {
                     Button {
                         searchQuery = ""
                     } label: {
                         Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.white.opacity(0.45))
+                            .foregroundStyle(theme.tertiaryText)
                     }
                     .buttonStyle(.plain)
                 }
@@ -233,10 +237,10 @@ struct ViewportOverlayView: View {
             .padding(.vertical, 8)
             .background(
                 RoundedRectangle(cornerRadius: 8)
-                    .fill(Color.white.opacity(0.06))
+                    .fill(theme.inputBackground)
                     .overlay(
                         RoundedRectangle(cornerRadius: 8)
-                            .strokeBorder(Color.white.opacity(0.10), lineWidth: 1)
+                            .strokeBorder(theme.inputBorder, lineWidth: 1)
                     )
             )
 
@@ -245,10 +249,10 @@ struct ViewportOverlayView: View {
                     Spacer()
                     Image(systemName: store.isScanningWindows ? "hourglass" : "macwindow")
                         .font(.system(size: 28))
-                        .foregroundStyle(.white.opacity(0.35))
+                        .foregroundStyle(theme.tertiaryText)
                     Text(store.isScanningWindows ? "正在扫描当前打开的应用窗口..." : "没有发现尚未纳管的标准窗口")
                         .font(.system(size: 13))
-                        .foregroundStyle(.white.opacity(0.5))
+                        .foregroundStyle(theme.mutedText)
                     Spacer()
                 }
                 .frame(maxWidth: .infinity)
@@ -284,10 +288,10 @@ struct ViewportOverlayView: View {
         .padding(13)
         .background(
             RoundedRectangle(cornerRadius: 11)
-                .fill(Color.white.opacity(0.04))
+                .fill(theme.cardBackground)
                 .overlay(
                     RoundedRectangle(cornerRadius: 11)
-                        .strokeBorder(Color.white.opacity(0.08), lineWidth: 1)
+                        .strokeBorder(theme.cardBorder, lineWidth: 1)
                 )
         )
     }
@@ -301,20 +305,20 @@ struct ViewportOverlayView: View {
 
             Text(section.appName)
                 .font(.system(size: 13.5, weight: .semibold))
-                .foregroundStyle(Color.white)
+                .foregroundStyle(theme.primaryText)
 
             if section.isRemoteStreamApp {
                 Text("远程串流")
                     .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(Color.cyan)
+                    .foregroundStyle(theme.infoAccent)
                     .padding(.horizontal, 7)
                     .padding(.vertical, 2)
-                    .background(Capsule().fill(Color.cyan.opacity(0.16)))
+                    .background(Capsule().fill(theme.infoBadgeFill))
             }
 
             Text("\(section.windows.count) 个窗口")
                 .font(.system(size: 11))
-                .foregroundStyle(Color.white.opacity(0.5))
+                .foregroundStyle(theme.mutedText)
 
             if isAutoEnabled {
                 HStack(spacing: 3) {
@@ -323,10 +327,10 @@ struct ViewportOverlayView: View {
                     Text("启动自动收入")
                         .font(.system(size: 10.5, weight: .medium))
                 }
-                .foregroundStyle(Color.green)
+                .foregroundStyle(theme.successAccent)
                 .padding(.horizontal, 7)
                 .padding(.vertical, 2)
-                .background(Capsule().fill(Color.green.opacity(0.15)))
+                .background(Capsule().fill(theme.successBadgeFill))
             }
 
             Spacer()
@@ -340,10 +344,10 @@ struct ViewportOverlayView: View {
                     Text("智能建组…")
                         .font(.system(size: 11.5, weight: .medium))
                 }
-                .foregroundStyle(Color.white.opacity(0.86))
+                .foregroundStyle(theme.secondaryText)
                 .padding(.horizontal, 9)
                 .padding(.vertical, 4)
-                .background(RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(0.08)))
+                .background(RoundedRectangle(cornerRadius: 6).fill(theme.controlFill))
             }
             .buttonStyle(.plain)
             .help("基于此应用智能推导分组规则并自动拉取所有同类窗口（支持合并不同远端的同名应用）")
@@ -357,7 +361,7 @@ struct ViewportOverlayView: View {
                         .foregroundStyle(Color.accentColor)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 4)
-                        .background(RoundedRectangle(cornerRadius: 6).fill(Color.accentColor.opacity(0.16)))
+                        .background(RoundedRectangle(cornerRadius: 6).fill(theme.accentTintFill))
                 }
                 .buttonStyle(.plain)
             }
@@ -372,37 +376,37 @@ struct ViewportOverlayView: View {
                 HStack(spacing: 10) {
                     Image(systemName: "macwindow")
                         .font(.system(size: 12))
-                        .foregroundStyle(Color.white.opacity(0.55))
+                        .foregroundStyle(theme.mutedText)
 
                     Text(win.title)
                         .font(.system(size: 12.5))
-                        .foregroundStyle(Color.white.opacity(0.90))
+                        .foregroundStyle(theme.primaryText)
                         .lineLimit(1)
                         .truncationMode(.middle)
 
                     if win.isMinimized {
                         Text("已最小化")
                             .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(Color.orange)
+                            .foregroundStyle(theme.warningAccent)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 1.5)
-                            .background(Capsule().fill(Color.orange.opacity(0.15)))
+                            .background(Capsule().fill(theme.warningBadgeFill))
                     }
 
                     if win.isRemoteStreamWindow {
                         Text("等比防变形")
                             .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(Color.cyan)
+                            .foregroundStyle(theme.infoAccent)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 1.5)
-                            .background(Capsule().fill(Color.cyan.opacity(0.15)))
+                            .background(Capsule().fill(theme.infoBadgeFill))
                     }
 
                     Spacer()
 
                     Text("\(Int(win.frame.width))×\(Int(win.frame.height))")
                         .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(Color.white.opacity(0.38))
+                        .foregroundStyle(theme.tertiaryText)
 
                     HStack(spacing: 3) {
                         Image(systemName: "plus.square.on.square")
@@ -410,10 +414,10 @@ struct ViewportOverlayView: View {
                         Text("收入容器")
                             .font(.system(size: 11.5, weight: .medium))
                     }
-                    .foregroundStyle(Color.white)
+                    .foregroundStyle(theme.onAccentText)
                     .padding(.horizontal, 9)
                     .padding(.vertical, 4)
-                    .background(RoundedRectangle(cornerRadius: 6).fill(Color.accentColor.opacity(0.85)))
+                    .background(RoundedRectangle(cornerRadius: 6).fill(Color.accentColor.opacity(theme.isDark ? 0.85 : 0.92)))
                 }
                 .contentShape(Rectangle())
             }
@@ -424,16 +428,16 @@ struct ViewportOverlayView: View {
             } label: {
                 Image(systemName: "folder.badge.plus")
                     .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(Color.white.opacity(0.78))
+                    .foregroundStyle(theme.secondaryText)
                     .frame(width: 28, height: 24)
-                    .background(RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(0.08)))
+                    .background(RoundedRectangle(cornerRadius: 6).fill(theme.controlFill))
             }
             .buttonStyle(.plain)
             .help("以此窗口为样本智能建组 / 归入指定分组")
         }
         .padding(.horizontal, 11)
         .padding(.vertical, 7.5)
-        .background(RoundedRectangle(cornerRadius: 7).fill(Color.white.opacity(0.04)))
+        .background(RoundedRectangle(cornerRadius: 7).fill(theme.subtleRowFill))
     }
 
     // MARK: - Tab 2: Auto-Capture Rules Management
@@ -445,10 +449,10 @@ struct ViewportOverlayView: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("运行期间新打开的窗口也自动收入")
                         .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(theme.primaryText)
                     Text("开启后，除了启动 WindowGear 时自动聚合，运行期间「已开启自动收入」的应用新打开的标准窗口也会自动归入容器（手动移出的窗口不会被重复吸回）。")
                         .font(.system(size: 11.5))
-                        .foregroundStyle(.white.opacity(0.58))
+                        .foregroundStyle(theme.mutedText)
                 }
 
                 Spacer()
@@ -463,16 +467,16 @@ struct ViewportOverlayView: View {
             .padding(14)
             .background(
                 RoundedRectangle(cornerRadius: 11)
-                    .fill(Color.white.opacity(0.05))
+                    .fill(theme.cardBackground)
                     .overlay(
                         RoundedRectangle(cornerRadius: 11)
-                            .strokeBorder(Color.white.opacity(0.09), lineWidth: 1)
+                            .strokeBorder(theme.cardBorder, lineWidth: 1)
                     )
             )
 
             Text("按应用自动收入与「不再提醒」记录")
                 .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(.white.opacity(0.85))
+                .foregroundStyle(theme.secondaryText)
                 .padding(.top, 2)
 
             if store.autoCaptureStore.rules.isEmpty {
@@ -480,13 +484,13 @@ struct ViewportOverlayView: View {
                     Spacer()
                     Image(systemName: "bolt.badge.automatic")
                         .font(.system(size: 28))
-                        .foregroundStyle(.white.opacity(0.32))
+                        .foregroundStyle(theme.tertiaryText)
                     Text("暂无应用规则记录")
                         .font(.system(size: 13.5, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.65))
+                        .foregroundStyle(theme.secondaryText)
                     Text("当你手动收入某个应用的窗口时，右上角会弹出是否开启「启动自动收入」以及「不再提醒（仅针对该应用）」的选项，记录会展示在这里方便随时修改。")
                         .font(.system(size: 12))
-                        .foregroundStyle(.white.opacity(0.45))
+                        .foregroundStyle(theme.mutedText)
                         .multilineTextAlignment(.center)
                         .frame(maxWidth: 480)
                     Spacer()
@@ -506,10 +510,10 @@ struct ViewportOverlayView: View {
     }
 
     private func ruleRow(_ rule: AppAutoCaptureRule) -> some View {
-        let autoFg: Color = rule.autoCaptureOnLaunch ? Color.green : Color.white.opacity(0.65)
-        let autoBg: Color = rule.autoCaptureOnLaunch ? Color.green.opacity(0.16) : Color.white.opacity(0.07)
-        let askFg: Color = rule.dontAskAgain ? Color.orange : Color.white.opacity(0.70)
-        let askBg: Color = rule.dontAskAgain ? Color.orange.opacity(0.14) : Color.white.opacity(0.07)
+        let autoFg: Color = rule.autoCaptureOnLaunch ? theme.successAccent : theme.mutedText
+        let autoBg: Color = rule.autoCaptureOnLaunch ? theme.successBadgeFill : theme.controlFill
+        let askFg: Color = rule.dontAskAgain ? theme.warningAccent : theme.secondaryText
+        let askBg: Color = rule.dontAskAgain ? theme.warningBadgeFill : theme.controlFill
 
         return HStack(spacing: 12) {
             Image(nsImage: iconForRule(rule))
@@ -521,19 +525,19 @@ struct ViewportOverlayView: View {
                 HStack(spacing: 6) {
                     Text(rule.appName)
                         .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(Color.white)
+                        .foregroundStyle(theme.primaryText)
                     if RemoteStreamDetector.isOpenUUDockProxy(bundleIdentifier: rule.bundleIdentifier) {
                         Text("远程")
                             .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(Color.cyan)
+                            .foregroundStyle(theme.infoAccent)
                             .padding(.horizontal, 5.5)
                             .padding(.vertical, 1.5)
-                            .background(Capsule().fill(Color.cyan.opacity(0.16)))
+                            .background(Capsule().fill(theme.infoBadgeFill))
                     }
                 }
                 Text(rule.bundleIdentifier ?? rule.id)
                     .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(Color.white.opacity(0.42))
+                    .foregroundStyle(theme.tertiaryText)
             }
 
             Spacer()
@@ -581,9 +585,9 @@ struct ViewportOverlayView: View {
             } label: {
                 Image(systemName: "trash")
                     .font(.system(size: 12))
-                    .foregroundStyle(Color.white.opacity(0.50))
+                    .foregroundStyle(theme.mutedText)
                     .frame(width: 28, height: 28)
-                    .background(RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(0.06)))
+                    .background(RoundedRectangle(cornerRadius: 6).fill(theme.controlFill))
             }
             .buttonStyle(.plain)
             .help("删除此应用的规则记录（恢复默认询问状态）")
@@ -592,10 +596,10 @@ struct ViewportOverlayView: View {
         .padding(.vertical, 10)
         .background(
             RoundedRectangle(cornerRadius: 9)
-                .fill(Color.white.opacity(0.04))
+                .fill(theme.cardBackground)
                 .overlay(
                     RoundedRectangle(cornerRadius: 9)
-                        .strokeBorder(Color.white.opacity(0.08), lineWidth: 1)
+                        .strokeBorder(theme.cardBorder, lineWidth: 1)
                 )
         )
     }

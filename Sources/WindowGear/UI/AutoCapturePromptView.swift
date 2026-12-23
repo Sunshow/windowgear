@@ -5,6 +5,10 @@ struct AutoCapturePromptView: View {
     @ObservedObject var store: WorkspaceStore
     @State private var dontAskAgainChecked: Bool = false
 
+    private var theme: ThemePalette {
+        store.theme
+    }
+
     var body: some View {
         Group {
             if let prompt = store.pendingAutoCapturePrompt {
@@ -16,7 +20,7 @@ struct AutoCapturePromptView: View {
                 Color.clear
             }
         }
-        .environment(\.colorScheme, .dark)
+        .environment(\.colorScheme, theme.colorScheme)
     }
 
     private func promptCard(_ prompt: PendingAutoCapturePrompt) -> some View {
@@ -30,12 +34,12 @@ struct AutoCapturePromptView: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("启动时自动收入「\(prompt.appName)」？")
                         .font(.system(size: 13, weight: .bold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(theme.primaryText)
                         .lineLimit(1)
 
                     Text("开启后，每次启动 WindowGear 会自动聚合该应用的窗口")
                         .font(.system(size: 11.5))
-                        .foregroundStyle(.white.opacity(0.65))
+                        .foregroundStyle(theme.mutedText)
                         .lineLimit(1)
                 }
 
@@ -43,9 +47,9 @@ struct AutoCapturePromptView: View {
 
                 Image(systemName: "xmark")
                     .font(.system(size: 10.5, weight: .bold))
-                    .foregroundStyle(.white.opacity(0.55))
+                    .foregroundStyle(theme.mutedText)
                     .frame(width: 22, height: 22)
-                    .background(Color.white.opacity(0.07), in: Circle())
+                    .background(theme.controlFill, in: Circle())
                     .overlay(
                         FirstMouseClickSurface {
                             store.dismissAutoCapturePrompt(dontAskAgain: dontAskAgainChecked)
@@ -54,18 +58,18 @@ struct AutoCapturePromptView: View {
             }
 
             Divider()
-                .overlay(Color.white.opacity(0.10))
+                .overlay(theme.divider)
 
             HStack(spacing: 10) {
                 // Per-app "Don't ask again" checkbox (1-click responsive via FirstMouseClickSurface)
                 HStack(spacing: 6) {
                     Image(systemName: dontAskAgainChecked ? "checkmark.square.fill" : "square")
                         .font(.system(size: 13.5, weight: .medium))
-                        .foregroundStyle(dontAskAgainChecked ? Color.accentColor : .white.opacity(0.55))
+                        .foregroundStyle(dontAskAgainChecked ? Color.accentColor : theme.mutedText)
 
                     Text("不再提醒（仅针对 \(prompt.appName)）")
                         .font(.system(size: 11.5))
-                        .foregroundStyle(.white.opacity(0.82))
+                        .foregroundStyle(theme.secondaryText)
                         .lineLimit(1)
                         .truncationMode(.tail)
                 }
@@ -81,10 +85,10 @@ struct AutoCapturePromptView: View {
 
                 Text("暂不")
                     .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.85))
+                    .foregroundStyle(theme.secondaryText)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 5.5)
-                    .background(RoundedRectangle(cornerRadius: 7).fill(Color.white.opacity(0.10)))
+                    .background(RoundedRectangle(cornerRadius: 7).fill(theme.controlFill))
                     .overlay(
                         FirstMouseClickSurface {
                             store.dismissAutoCapturePrompt(dontAskAgain: dontAskAgainChecked)
@@ -93,7 +97,7 @@ struct AutoCapturePromptView: View {
 
                 Text("自动收入")
                     .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(theme.onAccentText)
                     .padding(.horizontal, 13)
                     .padding(.vertical, 5.5)
                     .background(RoundedRectangle(cornerRadius: 7).fill(Color.accentColor))
@@ -109,11 +113,11 @@ struct AutoCapturePromptView: View {
         .frame(width: 440, height: 112)
         .background(
             RoundedRectangle(cornerRadius: 12)
-                .fill(Color(nsColor: NSColor(calibratedRed: 0.13, green: 0.14, blue: 0.18, alpha: 0.98)))
+                .fill(theme.promptBackground)
         )
         .overlay(
             RoundedRectangle(cornerRadius: 12)
-                .strokeBorder(Color.accentColor.opacity(0.55), lineWidth: 1.2)
+                .strokeBorder(Color.accentColor.opacity(theme.isDark ? 0.55 : 0.45), lineWidth: 1.2)
         )
     }
 }

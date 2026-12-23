@@ -12,6 +12,7 @@ private final class FirstMouseHostingView<Content: View>: NSHostingView<Content>
 }
 
 private final class FrameRailView: NSView {
+    weak var store: WorkspaceStore?
     var isBottomRail: Bool = false
 
     override init(frame frameRect: NSRect) {
@@ -27,11 +28,17 @@ private final class FrameRailView: NSView {
         true
     }
 
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+
     override func draw(_ dirtyRect: NSRect) {
-        NSColor(calibratedRed: 0.11, green: 0.12, blue: 0.14, alpha: 0.99).setFill()
+        let palette = store?.theme ?? ThemePalette.forAppearance(effectiveAppearance)
+        palette.nsSidebarAndRailBackground.setFill()
         bounds.fill()
 
-        NSColor.white.withAlphaComponent(0.16).setFill()
+        palette.nsRailSeam.setFill()
         if isBottomRail {
             // Top 1px inner viewport seam & bottom 1px visible outer edge
             CGRect(x: 0, y: bounds.height - 1, width: bounds.width, height: 1).fill()
@@ -44,7 +51,7 @@ private final class FrameRailView: NSView {
     }
 }
 
-/// Opaque dark letterbox/pillarbox framing strip around an aspect-ratio-locked hosted window (such as OpenUU remote streaming).
+/// Opaque theme-aware letterbox/pillarbox framing strip around an aspect-ratio-locked hosted window (such as OpenUU remote streaming).
 /// Blocks desktop/background window bleed-through, intercepts stray clicks, supports 1:1 lockstep dragging,
 /// double-click to snap container to aspect ratio, and right-click quick actions.
 private final class ViewportMatteView: NSView {
@@ -76,12 +83,18 @@ private final class ViewportMatteView: NSView {
         false
     }
 
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+
     override func draw(_ dirtyRect: NSRect) {
-        NSColor(calibratedRed: 0.075, green: 0.082, blue: 0.098, alpha: 0.99).setFill()
+        let palette = store?.theme ?? ThemePalette.forAppearance(effectiveAppearance)
+        palette.nsMatteBackground.setFill()
         bounds.fill()
 
         guard bounds.width >= 1, bounds.height >= 1 else { return }
-        NSColor.white.withAlphaComponent(0.10).setFill()
+        palette.nsMatteSeam.setFill()
         switch innerEdge {
         case .bottom:
             CGRect(x: 0, y: 0, width: bounds.width, height: 1).fill()
@@ -152,7 +165,7 @@ private final class ViewportMatteView: NSView {
     private func presentContextMenu(with event: NSEvent) {
         guard store != nil else { return }
         let menu = NSMenu()
-        menu.appearance = NSAppearance(named: .darkAqua)
+        menu.appearance = self.effectiveAppearance
 
         let snapItem = NSMenuItem(
             title: "容器贴合此窗口比例（消除留边）",
@@ -215,6 +228,11 @@ private final class ResizeBorderOverlayView: NSView {
         true
     }
 
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         // Paint alpha = 1/255 ONLY in the outer `outerHalo` ring outside the visible chrome so macOS WindowServer
         // delivers hover/drag events 5pt outside the visible border while keeping the center viewport 100% 0-alpha!
@@ -233,10 +251,11 @@ private final class ResizeBorderOverlayView: NSView {
         CGRect(x: w - o, y: o, width: o, height: h - 2 * o).fill()
 
         // Crisp 1px outer frame line around the visible chrome perimeter (`insetBy(o, o)`)
+        let palette = store?.theme ?? ThemePalette.forAppearance(effectiveAppearance)
         let visibleFrame = bounds.insetBy(dx: o + 0.5, dy: o + 0.5)
         let borderPath = NSBezierPath(rect: visibleFrame)
         borderPath.lineWidth = 1.0
-        NSColor.white.withAlphaComponent(0.18).setStroke()
+        palette.nsOuterPerimeterBorder.setStroke()
         borderPath.stroke()
     }
 
@@ -516,6 +535,8 @@ final class ContainerWindowController: NSWindowController, NSWindowDelegate, Con
 
         super.init(window: panel)
         panel.delegate = self
+        bottomRailView.store = store
+        rightRailView.store = store
         resizeOverlayView.store = store
         topMatteView.store = store
         bottomMatteView.store = store
@@ -524,6 +545,7 @@ final class ContainerWindowController: NSWindowController, NSWindowDelegate, Con
 
         setupViewHierarchy(in: panel)
         store.containerController = self
+        updateAppearance()
         updateViewportPresentation()
     }
 
@@ -761,6 +783,22 @@ final class ContainerWindowController: NSWindowController, NSWindowDelegate, Con
         return false
     }
 
+    func updateAppearance() {
+        let targetAppearance = store.appearanceMode.nsAppearance
+        window?.appearance = targetAppearance
+        promptPanel?.appearance = targetAppearance
+        sidebarHostingView.appearance = targetAppearance
+        tabBarHostingView.appearance = targetAppearance
+        viewportOverlayHostingView.appearance = targetAppearance
+        bottomRailView.needsDisplay = true
+        rightRailView.needsDisplay = true
+        topMatteView.needsDisplay = true
+        bottomMatteView.needsDisplay = true
+        leftMatteView.needsDisplay = true
+        rightMatteView.needsDisplay = true
+        resizeOverlayView.needsDisplay = true
+    }
+
     func updateViewportPresentation() {
         let useCutout = store.shouldUseTransparentViewportCutout
         if !useCutout {
@@ -800,6 +838,7 @@ final class ContainerWindowController: NSWindowController, NSWindowDelegate, Con
         )
         panel.isOpaque = false
         panel.backgroundColor = .clear
+        panel.appearance = store.appearanceMode.nsAppearance
         panel.hasShadow = true
         panel.hidesOnDeactivate = false
         panel.isFloatingPanel = false

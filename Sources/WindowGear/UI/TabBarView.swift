@@ -12,6 +12,10 @@ struct TabBarView: View {
     private let tabSpacing: CGFloat = 6
     private let reservedOverflowControlsWidth: CGFloat = 144
 
+    private var theme: ThemePalette {
+        store.theme
+    }
+
     private var reservedDragAndToolbarWidth: CGFloat {
         guard store.activeWindow != nil && !store.isWindowPickerPresented else {
             return 216
@@ -35,10 +39,10 @@ struct TabBarView: View {
                         HStack(spacing: 6) {
                             Image(systemName: "macwindow.on.rectangle")
                                 .font(.system(size: 12))
-                                .foregroundStyle(.white.opacity(0.42))
+                                .foregroundStyle(theme.tertiaryText)
                             Text("按住此处空白区域可整体拖动容器 · 拖外边框可整体缩放")
                                 .font(.system(size: 12))
-                                .foregroundStyle(.white.opacity(0.45))
+                                .foregroundStyle(theme.mutedText)
                                 .lineLimit(1)
                         }
                         .padding(.leading, 14)
@@ -52,12 +56,12 @@ struct TabBarView: View {
                     if let message = store.statusMessage {
                         Text(message)
                             .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.white.opacity(0.90))
+                            .foregroundStyle(theme.primaryText)
                             .lineLimit(1)
                             .frame(maxWidth: 220)
                             .padding(.horizontal, 9)
                             .padding(.vertical, 4)
-                            .background(Capsule().fill(Color.accentColor.opacity(0.30)))
+                            .background(Capsule().fill(theme.accentStrongTintFill))
                             .allowsHitTesting(false)
                     }
 
@@ -79,13 +83,13 @@ struct TabBarView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color(nsColor: NSColor(calibratedRed: 0.13, green: 0.14, blue: 0.17, alpha: 0.99)))
+        .background(theme.tabBarBackground)
         .overlay(alignment: .bottom) {
             Rectangle()
-                .fill(Color.white.opacity(0.11))
+                .fill(theme.chromeBorder)
                 .frame(height: 1)
         }
-        .environment(\.colorScheme, .dark)
+        .environment(\.colorScheme, theme.colorScheme)
     }
 
     // MARK: - Overflow Layout Calculation
@@ -189,11 +193,11 @@ struct TabBarView: View {
             Button(action: onStepLeft) {
                 Image(systemName: "chevron.left")
                     .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.white.opacity(canScrollLeft ? 0.85 : 0.25))
+                    .foregroundStyle(canScrollLeft ? theme.secondaryText : theme.disabledText)
                     .frame(width: 24, height: 28)
                     .background(
                         RoundedRectangle(cornerRadius: 6)
-                            .fill(Color.white.opacity(canScrollLeft ? 0.09 : 0.03))
+                            .fill(canScrollLeft ? theme.controlFill : theme.subtleRowFill)
                     )
                     .contentShape(Rectangle())
             }
@@ -208,6 +212,7 @@ struct TabBarView: View {
                     overflowWindows: leftHiddenWindows,
                     allWindows: allWindows,
                     activeWindowID: store.activeWindowID,
+                    theme: theme,
                     onSelectWindow: { wid in
                         store.selectWindow(wid)
                     }
@@ -234,6 +239,7 @@ struct TabBarView: View {
                     overflowWindows: rightHiddenWindows,
                     allWindows: allWindows,
                     activeWindowID: store.activeWindowID,
+                    theme: theme,
                     onSelectWindow: { wid in
                         store.selectWindow(wid)
                     }
@@ -246,11 +252,11 @@ struct TabBarView: View {
             Button(action: onStepRight) {
                 Image(systemName: "chevron.right")
                     .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.white.opacity(canScrollRight ? 0.85 : 0.25))
+                    .foregroundStyle(canScrollRight ? theme.secondaryText : theme.disabledText)
                     .frame(width: 24, height: 28)
                     .background(
                         RoundedRectangle(cornerRadius: 6)
-                            .fill(Color.white.opacity(canScrollRight ? 0.09 : 0.03))
+                            .fill(canScrollRight ? theme.controlFill : theme.subtleRowFill)
                     )
                     .contentShape(Rectangle())
             }
@@ -265,6 +271,11 @@ struct TabBarView: View {
     private var rightToolbarButtons: some View {
         HStack(spacing: 6) {
             if let active = store.activeWindow, !store.isWindowPickerPresented {
+                let aspectLocked = active.isAspectRatioLocked
+                let aspectFg: Color = aspectLocked ? (theme.isDark ? Color.white : Color.accentColor) : theme.secondaryText
+                let aspectBg: Color = aspectLocked ? theme.accentStrongTintFill : theme.controlFill
+                let aspectBorder: Color = aspectLocked ? Color.accentColor.opacity(0.75) : Color.clear
+
                 Button {
                     store.toggleActiveWindowAspectRatioLock()
                 } label: {
@@ -272,19 +283,13 @@ struct TabBarView: View {
                         Image(systemName: "aspectratio")
                             .font(.system(size: 11, weight: .semibold))
                         Text("等比")
-                            .font(.system(size: 11, weight: active.isAspectRatioLocked ? .semibold : .medium))
+                            .font(.system(size: 11, weight: aspectLocked ? .semibold : .medium))
                     }
-                    .foregroundStyle(active.isAspectRatioLocked ? .white : .white.opacity(0.80))
+                    .foregroundStyle(aspectFg)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 5)
-                    .background(
-                        RoundedRectangle(cornerRadius: 6)
-                            .fill(active.isAspectRatioLocked ? Color.accentColor.opacity(0.34) : Color.white.opacity(0.09))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 6)
-                            .strokeBorder(active.isAspectRatioLocked ? Color.accentColor.opacity(0.78) : Color.clear, lineWidth: 1)
-                    )
+                    .background(RoundedRectangle(cornerRadius: 6).fill(aspectBg))
+                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(aspectBorder, lineWidth: 1))
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -304,10 +309,10 @@ struct TabBarView: View {
                             Text("贴合")
                                 .font(.system(size: 11, weight: .medium))
                         }
-                        .foregroundStyle(.white.opacity(0.86))
+                        .foregroundStyle(theme.secondaryText)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 5)
-                        .background(RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(0.09)))
+                        .background(RoundedRectangle(cornerRadius: 6).fill(theme.controlFill))
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -323,10 +328,10 @@ struct TabBarView: View {
                         Text("对齐")
                             .font(.system(size: 11, weight: .medium))
                     }
-                    .foregroundStyle(.white.opacity(0.82))
+                    .foregroundStyle(theme.secondaryText)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 5)
-                    .background(RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(0.09)))
+                    .background(RoundedRectangle(cornerRadius: 6).fill(theme.controlFill))
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -338,9 +343,9 @@ struct TabBarView: View {
             } label: {
                 Image(systemName: store.isWindowPickerPresented ? "chevron.down" : "plus")
                     .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.88))
+                    .foregroundStyle(theme.primaryText)
                     .frame(width: 27, height: 27)
-                    .background(RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(0.11)))
+                    .background(RoundedRectangle(cornerRadius: 6).fill(theme.elevatedControlFill))
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -414,19 +419,19 @@ struct TabBarView: View {
         return HStack(spacing: 6) {
             HStack(spacing: 6) {
                 Circle()
-                    .fill(isActive ? Color.accentColor : Color.white.opacity(0.28))
+                    .fill(isActive ? Color.accentColor : theme.tertiaryText.opacity(0.68))
                     .frame(width: 6.5, height: 6.5)
 
                 Text(window.title)
                     .font(.system(size: 12, weight: isActive ? .semibold : .regular))
-                    .foregroundStyle(isActive ? .white : .white.opacity(0.78))
+                    .foregroundStyle(isActive ? theme.primaryText : theme.secondaryText)
                     .lineLimit(1)
                     .truncationMode(.tail)
 
                 if window.isAspectRatioLocked {
                     Image(systemName: "aspectratio")
                         .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(Color.cyan.opacity(isActive ? 0.92 : 0.68))
+                        .foregroundStyle(theme.infoAccent.opacity(isActive ? 0.95 : 0.72))
                 }
             }
             .padding(.leading, 10)
@@ -443,7 +448,7 @@ struct TabBarView: View {
 
             Image(systemName: "arrow.up.right.square")
                 .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(.white.opacity(isActive ? 0.78 : 0.48))
+                .foregroundStyle(isActive ? theme.secondaryText : theme.tertiaryText)
                 .frame(width: 22, height: 22)
                 .overlay(
                     FirstMouseClickSurface(
@@ -458,11 +463,11 @@ struct TabBarView: View {
         .frame(minWidth: minTabWidth, maxWidth: maxTabWidth)
         .background(
             RoundedRectangle(cornerRadius: 7)
-                .fill(isActive ? Color.white.opacity(0.16) : Color.white.opacity(0.05))
+                .fill(theme.tabItemFill(isActive: isActive))
         )
         .overlay(
             RoundedRectangle(cornerRadius: 7)
-                .strokeBorder(isActive ? Color.accentColor.opacity(0.80) : Color.white.opacity(0.08), lineWidth: 1)
+                .strokeBorder(theme.tabItemBorder(isActive: isActive), lineWidth: 1)
         )
         .help(window.title)
     }
@@ -476,6 +481,7 @@ private struct OverflowDropdownMenuButton: NSViewRepresentable {
     let overflowWindows: [ManagedWindow]
     let allWindows: [ManagedWindow]
     let activeWindowID: CGWindowID?
+    let theme: ThemePalette
     let onSelectWindow: (CGWindowID) -> Void
 
     func makeNSView(context: Context) -> OverflowPillNSView {
@@ -494,6 +500,7 @@ private struct OverflowDropdownMenuButton: NSViewRepresentable {
         view.overflowWindows = overflowWindows
         view.allWindows = allWindows
         view.activeWindowID = activeWindowID
+        view.theme = theme
         view.onSelectWindow = onSelectWindow
         view.needsDisplay = true
         view.invalidateIntrinsicContentSize()
@@ -505,6 +512,7 @@ private struct OverflowDropdownMenuButton: NSViewRepresentable {
         var overflowWindows: [ManagedWindow] = []
         var allWindows: [ManagedWindow] = []
         var activeWindowID: CGWindowID?
+        var theme: ThemePalette = .dark
         var onSelectWindow: ((CGWindowID) -> Void)?
 
         private var isHovered = false
@@ -516,6 +524,11 @@ private struct OverflowDropdownMenuButton: NSViewRepresentable {
 
         override var mouseDownCanMoveWindow: Bool {
             false
+        }
+
+        override func viewDidChangeEffectiveAppearance() {
+            super.viewDidChangeEffectiveAppearance()
+            needsDisplay = true
         }
 
         override var intrinsicContentSize: NSSize {
@@ -552,9 +565,7 @@ private struct OverflowDropdownMenuButton: NSViewRepresentable {
         }
 
         override func draw(_ dirtyRect: NSRect) {
-            let bgColor = isHovered
-                ? NSColor.controlAccentColor.withAlphaComponent(0.38)
-                : NSColor.controlAccentColor.withAlphaComponent(0.22)
+            let bgColor = theme.nsOverflowPillBackground(isHovered: isHovered)
             let borderColor = NSColor.controlAccentColor.withAlphaComponent(isHovered ? 0.85 : 0.55)
 
             let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
@@ -568,7 +579,7 @@ private struct OverflowDropdownMenuButton: NSViewRepresentable {
             let displayString = "\(label) ▾"
             let attrs: [NSAttributedString.Key: Any] = [
                 .font: NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold),
-                .foregroundColor: NSColor.white.withAlphaComponent(0.95)
+                .foregroundColor: theme.nsOverflowPillForeground
             ]
             let strSize = (displayString as NSString).size(withAttributes: attrs)
             let drawPt = NSPoint(
@@ -580,7 +591,7 @@ private struct OverflowDropdownMenuButton: NSViewRepresentable {
 
         override func mouseDown(with event: NSEvent) {
             let menu = NSMenu()
-            menu.appearance = NSAppearance(named: .darkAqua)
+            menu.appearance = self.effectiveAppearance
 
             let headerTitle = isLeftDirection
                 ? "左侧收纳的窗口 (\(overflowWindows.count))"
@@ -607,7 +618,7 @@ private struct OverflowDropdownMenuButton: NSViewRepresentable {
                 menu.addItem(NSMenuItem.separator())
                 let allSubmenuItem = NSMenuItem(title: "当前应用全部标签 (\(allWindows.count))", action: nil, keyEquivalent: "")
                 let allSubmenu = NSMenu()
-                allSubmenu.appearance = NSAppearance(named: .darkAqua)
+                allSubmenu.appearance = self.effectiveAppearance
                 for (idx, win) in allWindows.enumerated() {
                     let subItem = NSMenuItem(
                         title: "\(idx + 1). \(truncatedTitle(win.title))",

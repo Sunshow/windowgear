@@ -438,6 +438,75 @@ final class WindowGearTests: XCTestCase {
         XCTAssertFalse(badQuitCalled)
         XCTAssertNil(badInstaller.installedPackageName)
     }
+
+    // MARK: - Appearance Mode & Theme Palette Tests
+
+    func testAppearanceModeDefaultsPersistenceAndResolution() {
+        let suiteName = "com.sunshow.windowgear.appearance-tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // Default is .system ("跟随系统")
+        XCTAssertEqual(AppearanceMode.load(from: defaults), .system)
+
+        // Round-trip save & load
+        AppearanceMode.light.save(to: defaults)
+        XCTAssertEqual(AppearanceMode.load(from: defaults), .light)
+
+        AppearanceMode.dark.save(to: defaults)
+        XCTAssertEqual(AppearanceMode.load(from: defaults), .dark)
+
+        AppearanceMode.system.save(to: defaults)
+        XCTAssertEqual(AppearanceMode.load(from: defaults), .system)
+
+        // Unknown value falls back to .system
+        defaults.set("unexpected_mode", forKey: AppearanceMode.userDefaultsKey)
+        XCTAssertEqual(AppearanceMode.load(from: defaults), .system)
+
+        // Resolution logic
+        XCTAssertTrue(AppearanceMode.system.resolvedIsDark(systemIsDark: true))
+        XCTAssertFalse(AppearanceMode.system.resolvedIsDark(systemIsDark: false))
+        XCTAssertFalse(AppearanceMode.light.resolvedIsDark(systemIsDark: true))
+        XCTAssertFalse(AppearanceMode.light.resolvedIsDark(systemIsDark: false))
+        XCTAssertTrue(AppearanceMode.dark.resolvedIsDark(systemIsDark: true))
+        XCTAssertTrue(AppearanceMode.dark.resolvedIsDark(systemIsDark: false))
+
+        // NSAppearance mapping
+        XCTAssertNil(AppearanceMode.system.nsAppearance)
+        XCTAssertEqual(AppearanceMode.light.nsAppearance?.name, .aqua)
+        XCTAssertEqual(AppearanceMode.dark.nsAppearance?.name, .darkAqua)
+    }
+
+    @MainActor
+    func testThemePaletteContrastAndWorkspaceStoreThemeSwitching() {
+        let lightSidebarRGB = ThemePalette.light.nsSidebarAndRailBackground.usingColorSpace(.deviceRGB)!
+        let darkSidebarRGB = ThemePalette.dark.nsSidebarAndRailBackground.usingColorSpace(.deviceRGB)!
+        XCTAssertGreaterThan(lightSidebarRGB.brightnessComponent, 0.85)
+        XCTAssertLessThan(darkSidebarRGB.brightnessComponent, 0.25)
+
+        let lightMatteRGB = ThemePalette.light.nsMatteBackground.usingColorSpace(.deviceRGB)!
+        let darkMatteRGB = ThemePalette.dark.nsMatteBackground.usingColorSpace(.deviceRGB)!
+        XCTAssertGreaterThan(lightMatteRGB.brightnessComponent, 0.85)
+        XCTAssertLessThan(darkMatteRGB.brightnessComponent, 0.20)
+
+        let store = WorkspaceStore(
+            previewAppGroups: [],
+            previewDiscoveredSections: [],
+            previewLogicalGroups: [],
+            previewAutoCaptureRules: [],
+            selectedAppGroupID: nil,
+            activeWindowID: nil,
+            isWindowPickerPresented: true,
+            overlayTab: .aboutAndUpdate,
+            previewAppearanceMode: .light
+        )
+        XCTAssertFalse(store.effectiveIsDark)
+        XCTAssertEqual(store.theme, .light)
+
+        store.appearanceMode = .dark
+        XCTAssertTrue(store.effectiveIsDark)
+        XCTAssertEqual(store.theme, .dark)
+    }
 }
 
 private final class MockUpdateInstaller: UpdateInstalling, @unchecked Sendable {
