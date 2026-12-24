@@ -18,6 +18,12 @@ struct ManagedWindow: Identifiable, Equatable, @unchecked Sendable {
     let axElement: AXUIElement
     let capturedAt: Date
 
+    func hostedFrame(in viewport: CGRect) -> CGRect {
+        isAspectRatioLocked
+            ? ScreenCoordinateConverter.aspectFitRect(in: viewport, aspectRatio: preferredAspectRatio)
+            : viewport
+    }
+
     static func == (lhs: ManagedWindow, rhs: ManagedWindow) -> Bool {
         lhs.id == rhs.id &&
         lhs.appGroupID == rhs.appGroupID &&

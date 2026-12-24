@@ -172,44 +172,7 @@ private final class ViewportMatteView: NSView {
             return
         }
 
-        let startMouse = NSEvent.mouseLocation
-        let startFrame = win.frame
-        var didDrag = false
-        NSEvent.isMouseCoalescingEnabled = true
-
-        win.trackEvents(matching: [.leftMouseDragged, .leftMouseUp], timeout: NSEvent.foreverDuration, mode: .eventTracking) { trackedEvent, stop in
-            guard let trackedEvent else {
-                stop.pointee = true
-                return
-            }
-
-            switch trackedEvent.type {
-            case .leftMouseDragged:
-                let currentMouse = NSEvent.mouseLocation
-                let dx = currentMouse.x - startMouse.x
-                let dy = currentMouse.y - startMouse.y
-                if !didDrag {
-                    if hypot(dx, dy) < 1.0 {
-                        return
-                    }
-                    didDrag = true
-                    store.beginInteractiveContainerTransform()
-                }
-                var proposed = startFrame
-                proposed.origin.x = round(startFrame.origin.x + dx)
-                proposed.origin.y = round(startFrame.origin.y + dy)
-                store.updateInteractiveContainerMove(proposedContainerAppKitFrame: proposed)
-
-            case .leftMouseUp:
-                if didDrag {
-                    store.endInteractiveContainerTransform()
-                }
-                stop.pointee = true
-
-            default:
-                break
-            }
-        }
+        win.trackHostedMove(from: event, store: store)
     }
 
     override func rightMouseDown(with event: NSEvent) {
@@ -518,70 +481,45 @@ private final class ResizeBorderOverlayView: NSView {
         let activeCursor = cursor(for: edges)
         activeCursor.set()
         didSetResizeCursor = true
-        let startMouse = NSEvent.mouseLocation
-        let startFrame = win.frame
-        NSEvent.isMouseCoalescingEnabled = true
-        store.beginInteractiveContainerTransform()
+        win.trackContainerTransform(from: event, store: store) { startFrame, dx, dy in
+            activeCursor.set()
+            var rect = startFrame
 
-        win.trackEvents(matching: [.leftMouseDragged, .leftMouseUp], timeout: NSEvent.foreverDuration, mode: .eventTracking) { [weak self] tracked, stop in
-            guard let self, let tracked else {
-                stop.pointee = true
-                return
+            if edges.contains(.right) {
+                rect.size.width = max(self.minContainerSize.width, round(startFrame.width + dx))
+            }
+            if edges.contains(.left) {
+                let proposedWidth = max(self.minContainerSize.width, round(startFrame.width - dx))
+                rect.origin.x = startFrame.maxX - proposedWidth
+                rect.size.width = proposedWidth
+            }
+            if edges.contains(.top) {
+                rect.size.height = max(self.minContainerSize.height, round(startFrame.height + dy))
+            }
+            if edges.contains(.bottom) {
+                let proposedHeight = max(self.minContainerSize.height, round(startFrame.height - dy))
+                rect.origin.y = startFrame.maxY - proposedHeight
+                rect.size.height = proposedHeight
             }
 
-            switch tracked.type {
-            case .leftMouseDragged:
-                activeCursor.set()
-                let cur = NSEvent.mouseLocation
-                let dx = cur.x - startMouse.x
-                let dy = cur.y - startMouse.y
-
-                var rect = startFrame
-
-                if edges.contains(.right) {
-                    rect.size.width = max(self.minContainerSize.width, round(startFrame.width + dx))
-                }
-                if edges.contains(.left) {
-                    let proposedWidth = max(self.minContainerSize.width, round(startFrame.width - dx))
-                    rect.origin.x = startFrame.maxX - proposedWidth
-                    rect.size.width = proposedWidth
-                }
-                if edges.contains(.top) {
-                    rect.size.height = max(self.minContainerSize.height, round(startFrame.height + dy))
-                }
-                if edges.contains(.bottom) {
-                    let proposedHeight = max(self.minContainerSize.height, round(startFrame.height - dy))
-                    rect.origin.y = startFrame.maxY - proposedHeight
-                    rect.size.height = proposedHeight
-                }
-
-                store.updateInteractiveContainerResize(proposedContainerAppKitFrame: rect)
-
-            case .leftMouseUp:
-                store.endInteractiveContainerTransform()
-                let endLocal = self.convert(tracked.locationInWindow, from: nil)
-                let endEdges = self.detectEdges(at: endLocal)
-                if endEdges.isEmpty {
-                    NSCursor.arrow.set()
-                    self.didSetResizeCursor = false
-                } else {
-                    self.cursor(for: endEdges).set()
-                    self.didSetResizeCursor = true
-                }
-                stop.pointee = true
-
-            default:
-                break
-            }
+            store.updateInteractiveContainerResize(proposedContainerAppKitFrame: rect)
+        }
+        let endLocal = convert(win.convertPoint(fromScreen: NSEvent.mouseLocation), from: nil)
+        let endEdges = detectEdges(at: endLocal)
+        if endEdges.isEmpty {
+            NSCursor.arrow.set()
+            didSetResizeCursor = false
+        } else {
+            cursor(for: endEdges).set()
         }
     }
 }
 
-/// Root container view whose center viewport rectangle contains ZERO views and ZERO layers (pure 0-alpha)
-/// whenever a hosted third-party window is active.
+/// Pass clicks through the transparent viewport except on the auto-capture card.
 private final class RootPassthroughView: NSView {
     var isViewportCutoutActive: Bool = false
     var viewportRectInView: CGRect = .zero
+    weak var promptView: NSView?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -599,7 +537,8 @@ private final class RootPassthroughView: NSView {
 
     override func hitTest(_ point: NSPoint) -> NSView? {
         let localPoint = convert(point, from: superview)
-        if isViewportCutoutActive && viewportRectInView.contains(localPoint) {
+        if isViewportCutoutActive && viewportRectInView.contains(localPoint),
+           promptView?.frame.contains(localPoint) != true {
             return nil
         }
         return super.hitTest(point)
@@ -609,6 +548,21 @@ private final class RootPassthroughView: NSView {
 private final class ContainerNSPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
+
+    private var applyingConstrainedMove = false
+
+    func moveToConstrainedOrigin(_ origin: CGPoint) {
+        applyingConstrainedMove = true
+        defer { applyingConstrainedMove = false }
+        setFrameOrigin(origin)
+    }
+
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        // Interactive moves already use cached menu bar and host bounds. Asking
+        // AppKit for the best Space here synchronizes pending display changes.
+        if applyingConstrainedMove { return frameRect }
+        return super.constrainFrameRect(frameRect, to: screen)
+    }
 }
 
 @MainActor
@@ -646,8 +600,6 @@ final class ContainerWindowController: NSWindowController, NSWindowDelegate, Con
     private var lastChromeLayout: ChromeLayoutSnapshot?
     private var savedPreZoomFrame: CGRect?
     private var isContainerHiddenMinimized: Bool = false
-    private var promptPanel: ContainerNSPanel?
-    private let promptPanelSize = CGSize(width: 440, height: 112)
 
     init(store: WorkspaceStore) {
         self.store = store
@@ -694,6 +646,7 @@ final class ContainerWindowController: NSWindowController, NSWindowDelegate, Con
         store.containerController = self
         updateAppearance()
         updateViewportPresentation()
+        updateAutoCapturePromptPresentation()
     }
 
     required init?(coder: NSCoder) {
@@ -949,11 +902,15 @@ final class ContainerWindowController: NSWindowController, NSWindowDelegate, Con
     }
 
     func setDirectContainerFrame(_ appKitFrame: CGRect) {
-        _ = setDirectContainerFrameInternal(appKitFrame)
+        _ = setDirectContainerFrameInternal(appKitFrame, constrainedMove: true)
+    }
+
+    func beginPanelMove() -> PanelMove? {
+        window.flatMap(PanelMove.init(panel:))
     }
 
     @discardableResult
-    private func setDirectContainerFrameInternal(_ appKitFrame: CGRect) -> Bool {
+    private func setDirectContainerFrameInternal(_ appKitFrame: CGRect, constrainedMove: Bool = false) -> Bool {
         guard let win = window else { return false }
         let current = win.frame
         let originChanged = abs(current.origin.x - appKitFrame.origin.x) > 0.25 ||
@@ -963,22 +920,23 @@ final class ContainerWindowController: NSWindowController, NSWindowDelegate, Con
         guard originChanged || sizeChanged else { return false }
 
         if !sizeChanged {
-            // Pure origin translation: bounds.size & local chrome layout are unchanged,
-            // and any attached child promptPanel moves automatically in WindowServer.
-            win.setFrameOrigin(appKitFrame.origin)
+            // A translation leaves all local view frames unchanged.
+            if constrainedMove, let panel = win as? ContainerNSPanel {
+                panel.moveToConstrainedOrigin(appKitFrame.origin)
+            } else {
+                win.setFrameOrigin(appKitFrame.origin)
+            }
             return true
         }
 
         win.setFrame(appKitFrame, display: true)
         layoutChromeSubviews()
-        positionPromptPanelIfNeeded()
         return true
     }
 
     func updateAppearance() {
         let targetAppearance = store.appearanceMode.nsAppearance
         window?.appearance = targetAppearance
-        promptPanel?.appearance = targetAppearance
         sidebarHostingView.appearance = targetAppearance
         tabBarHostingView.appearance = targetAppearance
         viewportOverlayHostingView.appearance = targetAppearance
@@ -1002,53 +960,25 @@ final class ContainerWindowController: NSWindowController, NSWindowDelegate, Con
     }
 
     func updateAutoCapturePromptPresentation() {
-        guard let win = window else { return }
-        if store.pendingAutoCapturePrompt != nil && !isContainerHiddenMinimized {
-            let pPanel = ensurePromptPanel()
-            positionPromptPanelIfNeeded()
-            if pPanel.parent == nil {
-                win.addChildWindow(pPanel, ordered: .above)
-            }
-            pPanel.orderFront(nil)
-        } else if let pPanel = promptPanel {
-            if pPanel.parent != nil {
-                win.removeChildWindow(pPanel)
-            }
-            pPanel.orderOut(nil)
+        guard store.pendingAutoCapturePrompt != nil else {
+            rootView.promptView?.removeFromSuperview()
+            rootView.promptView = nil
+            return
         }
-    }
+        guard rootView.promptView == nil else { return }
 
-    private func ensurePromptPanel() -> ContainerNSPanel {
-        if let existing = promptPanel {
-            return existing
-        }
-        let panel = ContainerNSPanel(
-            contentRect: CGRect(origin: .zero, size: promptPanelSize),
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
+        // A child NSPanel forces every pointer event through setFrameOrigin
+        // and can leave WindowManagement busy even after the last release.
+        let prompt = FirstMouseHostingView(rootView: AutoCapturePromptView(store: store))
+        let size = AutoCapturePromptView.cardSize
+        prompt.frame = CGRect(
+            x: rootView.bounds.maxX - outerResizeHalo - borderThickness - size.width - 16,
+            y: rootView.bounds.maxY - outerResizeHalo - topBarHeight - size.height - 12,
+            width: size.width, height: size.height
         )
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.appearance = store.appearanceMode.nsAppearance
-        panel.hasShadow = true
-        panel.hidesOnDeactivate = false
-        panel.isFloatingPanel = false
-        panel.becomesKeyOnlyIfNeeded = true
-        panel.isReleasedWhenClosed = false
-        panel.contentView = FirstMouseHostingView(rootView: AutoCapturePromptView(store: store))
-        promptPanel = panel
-        return panel
-    }
-
-    private func positionPromptPanelIfNeeded() {
-        guard let win = window, let pPanel = promptPanel else { return }
-        let x = win.frame.maxX - outerResizeHalo - borderThickness - promptPanelSize.width - 16
-        let y = win.frame.maxY - outerResizeHalo - topBarHeight - promptPanelSize.height - 12
-        let targetFrame = CGRect(x: round(x), y: round(y), width: promptPanelSize.width, height: promptPanelSize.height)
-        if pPanel.frame != targetFrame {
-            pPanel.setFrame(targetFrame, display: true)
-        }
+        prompt.autoresizingMask = [.minXMargin, .minYMargin]
+        rootView.addSubview(prompt, positioned: .below, relativeTo: resizeOverlayView)
+        rootView.promptView = prompt
     }
 
     func keepContainerFrontNonActivating() {
@@ -1067,7 +997,6 @@ final class ContainerWindowController: NSWindowController, NSWindowDelegate, Con
             isContainerHiddenMinimized = false
             win.orderFront(nil)
             store.containerDidDeminiaturize()
-            updateAutoCapturePromptPresentation()
         }
         if activateApp {
             NSApp.activate(ignoringOtherApps: true)
@@ -1083,7 +1012,6 @@ final class ContainerWindowController: NSWindowController, NSWindowDelegate, Con
             isContainerHiddenMinimized = false
             win.orderFront(nil)
             store.containerDidDeminiaturize()
-            updateAutoCapturePromptPresentation()
         } else if !win.isVisible {
             win.orderFront(nil)
             updateAutoCapturePromptPresentation()
@@ -1093,12 +1021,6 @@ final class ContainerWindowController: NSWindowController, NSWindowDelegate, Con
     func minimizeContainer() {
         guard let win = window, !isContainerHiddenMinimized else { return }
         isContainerHiddenMinimized = true
-        if let pPanel = promptPanel {
-            if pPanel.parent != nil {
-                win.removeChildWindow(pPanel)
-            }
-            pPanel.orderOut(nil)
-        }
         store.containerWillMinimize()
         win.orderOut(nil)
     }
@@ -1141,7 +1063,6 @@ final class ContainerWindowController: NSWindowController, NSWindowDelegate, Con
         let response = alert.runModal()
         switch response {
         case .alertFirstButtonReturn:
-            store.releaseAllWindows(synchronously: true)
             NSApp.terminate(nil)
         case .alertSecondButtonReturn:
             minimizeContainer()

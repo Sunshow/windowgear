@@ -129,9 +129,19 @@ enum AccessibilityBridge {
     }
 
     static func copyFrame(_ element: AXUIElement) -> CGRect? {
-        guard let origin = copyPosition(element), let size = copySize(element) else {
-            return nil
+        var values: CFArray?
+        let names = [kAXPositionAttribute, kAXSizeAttribute] as CFArray
+        let result = AXUIElementCopyMultipleAttributeValues(element, names, [], &values)
+        if result == .success, let pair = values as? [AnyObject], pair.count == 2,
+           CFGetTypeID(pair[0]) == AXValueGetTypeID(), CFGetTypeID(pair[1]) == AXValueGetTypeID() {
+            var rect = CGRect.zero
+            if AXValueGetValue(pair[0] as! AXValue, .cgPoint, &rect.origin),
+               AXValueGetValue(pair[1] as! AXValue, .cgSize, &rect.size) {
+                return rect
+            }
         }
+        guard result != .cannotComplete, result != .invalidUIElement,
+              let origin = copyPosition(element), let size = copySize(element) else { return nil }
         return CGRect(origin: origin, size: size)
     }
 
@@ -170,13 +180,31 @@ enum AccessibilityBridge {
         return nil
     }
 
-    static func isWindowAlive(_ element: AXUIElement, expectedWindowID: CGWindowID) -> Bool {
-        configureTimeout(element)
-        var wid: CGWindowID = 0
-        if _AXUIElementGetWindow(element, &wid) == .success, wid == expectedWindowID {
-            return copyString(element, attribute: kAXRoleAttribute as String) != nil
+    enum WindowStatus: Equatable, Sendable {
+        case closed
+        case title(String)
+        case unknown
+
+        init(result: AXError, title: String?) {
+            if result == .invalidUIElement {
+                self = .closed
+            } else if result == .success, let title {
+                self = .title(title)
+            } else {
+                // Busy applications can time out during a drag or switch.
+                self = .unknown
+            }
         }
-        return copyPosition(element) != nil
+    }
+
+    static func windowStatus(_ window: ManagedWindow) -> WindowStatus {
+        var wid: CGWindowID = 0
+        if _AXUIElementGetWindow(window.axElement, &wid) == .success, wid != 0, wid != window.id {
+            return .closed
+        }
+        var ref: CFTypeRef?
+        let result = AXUIElementCopyAttributeValue(window.axElement, kAXTitleAttribute as CFString, &ref)
+        return WindowStatus(result: result, title: ref as? String)
     }
 
     static func isStandardManageableWindow(_ element: AXUIElement) -> Bool {
@@ -198,12 +226,14 @@ enum AccessibilityBridge {
 
     static func discoverWindows(
         excludingPIDs: Set<pid_t>,
-        excludingWindowIDs: Set<CGWindowID> = []
+        excludingWindowIDs: Set<CGWindowID> = [],
+        limitingToPIDs: Set<pid_t>? = nil
     ) -> [DiscoveredAppSection] {
         let runningApps = NSWorkspace.shared.runningApplications.filter { app in
             !app.isTerminated &&
             app.activationPolicy == .regular &&
-            !excludingPIDs.contains(app.processIdentifier)
+            !excludingPIDs.contains(app.processIdentifier) &&
+            (limitingToPIDs?.contains(app.processIdentifier) ?? true)
         }
 
         var sectionsByGroup: [String: DiscoveredAppSection] = [:]
@@ -361,150 +391,88 @@ enum AccessibilityBridge {
         }
     }
 
-    static func setPosition(_ element: AXUIElement, origin: CGPoint, interactive: Bool = false) {
+    @discardableResult
+    static func setPosition(_ element: AXUIElement, origin: CGPoint, interactive: Bool = false) -> AXError {
         configureTimeout(element, seconds: interactive ? interactiveDragTimeoutSeconds : defaultTimeoutSeconds)
         var pt = origin
-        if let axPos = AXValueCreate(.cgPoint, &pt) {
-            AXUIElementSetAttributeValue(element, kAXPositionAttribute as CFString, axPos)
-        }
+        guard let axPos = AXValueCreate(.cgPoint, &pt) else { return .illegalArgument }
+        return AXUIElementSetAttributeValue(element, kAXPositionAttribute as CFString, axPos)
     }
 
-    static func setSize(_ element: AXUIElement, size: CGSize, interactive: Bool = false) {
+    @discardableResult
+    static func setSize(_ element: AXUIElement, size: CGSize, interactive: Bool = false) -> AXError {
         configureTimeout(element, seconds: interactive ? interactiveDragTimeoutSeconds : defaultTimeoutSeconds)
         var sz = size
-        if let axSize = AXValueCreate(.cgSize, &sz) {
-            AXUIElementSetAttributeValue(element, kAXSizeAttribute as CFString, axSize)
-        }
+        guard let axSize = AXValueCreate(.cgSize, &sz) else { return .illegalArgument }
+        return AXUIElementSetAttributeValue(element, kAXSizeAttribute as CFString, axSize)
     }
 
-    /// Sets window frame using minimal AX IPC round-trips during interactive gestures and Size -> Position -> Size
-    /// for cross-display programmatic placement, returning actual post-clamp frame.
+    /// Move off-screen tabs back to their display first. Stop on a timeout
+    /// instead of issuing multiple more requests to an unresponsive application.
     @discardableResult
-    static func setFrame(
-        _ element: AXUIElement,
-        frame: CGRect,
-        skipSizeIfMatching knownSize: CGSize? = nil,
-        skipPositionIfMatching knownOrigin: CGPoint? = nil,
-        interactive: Bool = false
-    ) -> CGRect {
-        configureTimeout(element, seconds: interactive ? interactiveDragTimeoutSeconds : defaultTimeoutSeconds)
-        if !interactive {
-            unminimizeIfNeeded(element)
-        }
+    static func restoreFrame(_ element: AXUIElement, frame: CGRect) -> Bool {
+        let moved = setPosition(element, origin: frame.origin, interactive: true)
+        if moved == .invalidUIElement { return true }
+        guard moved != .cannotComplete else { return false }
 
-        let sizeAlreadyMatches: Bool
-        if let ks = knownSize {
-            sizeAlreadyMatches = abs(ks.width - frame.width) <= 1.5 && abs(ks.height - frame.height) <= 1.5
-        } else if let cs = copySize(element) {
-            sizeAlreadyMatches = abs(cs.width - frame.width) <= 1.5 && abs(cs.height - frame.height) <= 1.5
-        } else {
-            sizeAlreadyMatches = false
-        }
+        let minimized = copyBool(element, attribute: kAXMinimizedAttribute as String) == true
+        if minimized && AXUIElementSetAttributeValue(
+            element, kAXMinimizedAttribute as CFString, kCFBooleanFalse
+        ) != .success { return false }
 
-        if sizeAlreadyMatches {
-            setPosition(element, origin: frame.origin, interactive: interactive)
-            if let actualOrigin = copyPosition(element) {
-                return CGRect(origin: actualOrigin, size: knownSize ?? frame.size)
+        // After moving back from a different display, AX can report success
+        // while applying only one dimension. Verify before clearing recovery.
+        guard var current = copyFrame(element) else { return false }
+        let target = HostedWindowPlacement(frame: frame)
+        if !minimized && target.matches(current) { return true }
+        for attempt in 0..<2 {
+            // A second write in the same display transaction can be ignored.
+            // Allow a slow display change to settle off the main thread.
+            if attempt == 1 && !Thread.isMainThread {
+                Thread.sleep(forTimeInterval: 0.1)
+                guard let settled = copyFrame(element) else { return false }
+                if target.matches(settled) { return true }
+                current = settled
             }
-            return frame
-        } else if interactive {
-            let originAlreadyMatches: Bool
-            if let ko = knownOrigin {
-                originAlreadyMatches = abs(ko.x - frame.origin.x) <= 1.0 && abs(ko.y - frame.origin.y) <= 1.0
-            } else {
-                originAlreadyMatches = false
-            }
-
-            if originAlreadyMatches {
-                // Right / bottom / bottom-right interactive resize: top-left Quartz origin is unchanged (2 AX IPCs instead of 5).
-                setSize(element, size: frame.size, interactive: true)
-                let actualSize = copySize(element) ?? frame.size
-                return CGRect(origin: knownOrigin ?? frame.origin, size: actualSize)
-            } else {
-                setPosition(element, origin: frame.origin, interactive: true)
-                setSize(element, size: frame.size, interactive: true)
-                return copyFrame(element) ?? frame
-            }
-        } else {
-            setSize(element, size: frame.size, interactive: false)
-            setPosition(element, origin: frame.origin, interactive: false)
-            setSize(element, size: frame.size, interactive: false)
-            return copyFrame(element) ?? frame
+            let resize = abs(current.width - frame.width) > 1.5 || abs(current.height - frame.height) > 1.5
+            if resize && setSize(element, size: frame.size, interactive: true) != .success { return false }
+            guard setPosition(element, origin: frame.origin, interactive: true) == .success,
+                  let actual = copyFrame(element) else { return false }
+            if target.matches(actual) { return true }
+            current = actual
         }
+        return false
     }
 
     static func parkWindow(_ element: AXUIElement, at parkingOrigin: CGPoint) {
         setPosition(element, origin: parkingOrigin, interactive: true)
     }
 
-    /// Checks whether the exact `windowID` has risen above all other applications' visible on-screen normal windows
-    /// in WindowServer's global Z-order stack (ignoring WindowGear itself and any off-screen parked windows).
-    static func isExactWindowAboveOtherApps(windowID: CGWindowID, pid: pid_t, selfPID: pid_t) -> Bool {
-        guard let infoList = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
-            return true
+    static func raise(_ window: AXUIElement, focus: Bool) {
+        configureTimeout(window, seconds: focus ? defaultTimeoutSeconds : interactiveDragTimeoutSeconds)
+        if focus {
+            AXUIElementSetAttributeValue(window, kAXMainAttribute as CFString, kCFBooleanTrue)
+            AXUIElementSetAttributeValue(window, kAXFocusedAttribute as CFString, kCFBooleanTrue)
         }
-        for entry in infoList {
-            guard let layer = entry[kCGWindowLayer as String] as? Int, layer == 0,
-                  let ownerPID = entry[kCGWindowOwnerPID as String] as? pid_t,
-                  ownerPID != selfPID else {
-                continue
-            }
-            if let alpha = entry[kCGWindowAlpha as String] as? Double, alpha <= 0.01 {
-                continue
-            }
-            var bounds: CGRect = .zero
-            if let boundsDict = entry[kCGWindowBounds as String] as? NSDictionary,
-               let parsed = CGRect(dictionaryRepresentation: boundsDict) {
-                bounds = parsed
-                if bounds.width < 80 || bounds.height < 80 {
-                    continue
-                }
-                // Skip 1px corner-parked windows so a previously active sibling tab doesn't mask a buried target tab
-                if ScreenCoordinateConverter.isEffectivelyOffScreen(bounds) {
-                    continue
-                }
-            }
-
-            let number = (entry[kCGWindowNumber as String] as? UInt32) ?? 0
-            if number == windowID {
-                return true
-            }
-            if ownerPID != pid {
-                // Another application's visible window is still in front of `windowID`
-                return false
-            }
-            // Same PID (e.g. a transient child dialog or sibling window still being parked): keep scanning downward
-        }
-        return false
+        AXUIElementPerformAction(window, kAXRaiseAction as CFString)
     }
 
-    /// Reliably brings a specific target window to front and activates its owning process on macOS 14/15.
-    static func raiseAndActivate(window: AXUIElement, windowID: CGWindowID, pid: pid_t, unminimizeFirst: Bool = false) {
-        configureTimeout(window)
+    @MainActor
+    static func activateProcess(pid: pid_t, windowID: CGWindowID) {
+        let app = NSRunningApplication(processIdentifier: pid)
+        if let app, NSApp.isActive {
+            NSApp.yieldActivation(to: app)
+        }
+        _ = SkyLightFocusBridge.forceFocusProcessWindow(pid: pid, windowID: windowID)
+        _ = app?.activate()
+    }
+
+    static func raiseAndActivate(window: AXUIElement, windowID: CGWindowID, pid: pid_t) {
         unhideAppIfNeeded(pid: pid)
-        if unminimizeFirst {
-            unminimizeIfNeeded(window)
+        raise(window, focus: true)
+        DispatchQueue.main.async {
+            activateProcess(pid: pid, windowID: windowID)
         }
-
-        AXUIElementSetAttributeValue(window, kAXMainAttribute as CFString, kCFBooleanTrue)
-        AXUIElementSetAttributeValue(window, kAXFocusedAttribute as CFString, kCFBooleanTrue)
-        AXUIElementPerformAction(window, kAXRaiseAction as CFString)
-
-        // Execute cooperative yield + SkyLight user-generated front-process + Cocoa activate together on Main Thread.
-        // Never skip runningApp.activate(): SkyLight sets front PSN, while activate() tells AppKit to raise the window above other apps.
-        DispatchQueue.main.syncIfNeeded {
-            if let runningApp = NSRunningApplication(processIdentifier: pid) {
-                if NSApp.isActive {
-                    NSApp.yieldActivation(to: runningApp)
-                }
-                _ = SkyLightFocusBridge.forceFocusProcessWindow(pid: pid, windowID: windowID)
-                _ = runningApp.activate()
-            } else {
-                _ = SkyLightFocusBridge.forceFocusProcessWindow(pid: pid, windowID: windowID)
-            }
-        }
-
-        AXUIElementPerformAction(window, kAXRaiseAction as CFString)
     }
 
     @discardableResult
@@ -517,155 +485,5 @@ enum AccessibilityBridge {
         }
         let closeBtn = btnObj as! AXUIElement
         return AXUIElementPerformAction(closeBtn, kAXPressAction as CFString) == .success
-    }
-}
-
-private extension DispatchQueue {
-    func syncIfNeeded(_ block: () -> Void) {
-        if Thread.isMainThread {
-            block()
-        } else {
-            DispatchQueue.main.sync(execute: block)
-        }
-    }
-}
-
-/// Latest-wins background frame syncer that streams position/size mutations on a dedicated `.userInteractive` queue,
-/// skipping redundant readback IPCs during normal interior moves while guaranteeing post-clamp alignment.
-final class WindowFrameSyncCoalescer: @unchecked Sendable {
-    struct SyncJob: @unchecked Sendable {
-        let element: AXUIElement
-        let windowID: CGWindowID
-        let targetRect: CGRect
-        let cachedSize: CGSize?
-        let cachedOrigin: CGPoint?
-        let positionOnly: Bool
-        let verifyActualPosition: Bool
-        let onAppliedActualFrame: (@MainActor @Sendable (CGWindowID, CGRect) -> Void)?
-
-        init(
-            element: AXUIElement,
-            windowID: CGWindowID,
-            targetRect: CGRect,
-            cachedSize: CGSize?,
-            cachedOrigin: CGPoint? = nil,
-            positionOnly: Bool,
-            verifyActualPosition: Bool = true,
-            onAppliedActualFrame: (@MainActor @Sendable (CGWindowID, CGRect) -> Void)?
-        ) {
-            self.element = element
-            self.windowID = windowID
-            self.targetRect = targetRect
-            self.cachedSize = cachedSize
-            self.cachedOrigin = cachedOrigin
-            self.positionOnly = positionOnly
-            self.verifyActualPosition = verifyActualPosition
-            self.onAppliedActualFrame = onAppliedActualFrame
-        }
-    }
-
-    struct ReconcileJob: @unchecked Sendable {
-        let element: AXUIElement
-        let windowID: CGWindowID
-        let fallbackSize: CGSize
-        let onActualFrame: @MainActor @Sendable (CGWindowID, CGRect) -> Void
-    }
-
-    private let lock = NSLock()
-    private var pendingJob: SyncJob?
-    private var pendingReconcile: ReconcileJob?
-    private var isRunning = false
-    private let queue = DispatchQueue(label: "com.sunshow.windowgear.ax-frame-sync", qos: .userInteractive)
-
-    func schedule(_ job: SyncJob) {
-        lock.lock()
-        pendingJob = job
-        pendingReconcile = nil
-        let shouldStart = !isRunning
-        if shouldStart {
-            isRunning = true
-        }
-        lock.unlock()
-
-        guard shouldStart else { return }
-        queue.async { [weak self] in
-            self?.drainLoop()
-        }
-    }
-
-    func scheduleReconcile(_ reconcile: ReconcileJob) {
-        lock.lock()
-        pendingReconcile = reconcile
-        let shouldStart = !isRunning
-        if shouldStart {
-            isRunning = true
-        }
-        lock.unlock()
-
-        guard shouldStart else { return }
-        queue.async { [weak self] in
-            self?.drainLoop()
-        }
-    }
-
-    private func drainLoop() {
-        while true {
-            lock.lock()
-            if let job = pendingJob {
-                pendingJob = nil
-                lock.unlock()
-                executeSyncJob(job)
-                continue
-            }
-            if let reconcile = pendingReconcile {
-                pendingReconcile = nil
-                lock.unlock()
-                executeReconcileJob(reconcile)
-                continue
-            }
-            isRunning = false
-            lock.unlock()
-            return
-        }
-    }
-
-    private func executeSyncJob(_ job: SyncJob) {
-        if job.positionOnly {
-            AccessibilityBridge.setPosition(job.element, origin: job.targetRect.origin, interactive: true)
-            guard job.verifyActualPosition, let callback = job.onAppliedActualFrame else {
-                return
-            }
-            let actualOrigin = AccessibilityBridge.copyPosition(job.element) ?? job.targetRect.origin
-            let actualRect = CGRect(origin: actualOrigin, size: job.cachedSize ?? job.targetRect.size)
-            let wid = job.windowID
-            DispatchQueue.main.async {
-                callback(wid, actualRect)
-            }
-        } else {
-            let actualRect = AccessibilityBridge.setFrame(
-                job.element,
-                frame: job.targetRect,
-                skipSizeIfMatching: job.cachedSize,
-                skipPositionIfMatching: job.cachedOrigin,
-                interactive: true
-            )
-            if let callback = job.onAppliedActualFrame {
-                let wid = job.windowID
-                DispatchQueue.main.async {
-                    callback(wid, actualRect)
-                }
-            }
-        }
-    }
-
-    private func executeReconcileJob(_ reconcile: ReconcileJob) {
-        AccessibilityBridge.configureTimeout(reconcile.element, seconds: 0.08)
-        guard let actualOrigin = AccessibilityBridge.copyPosition(reconcile.element) else { return }
-        let actualRect = CGRect(origin: actualOrigin, size: reconcile.fallbackSize)
-        let wid = reconcile.windowID
-        let callback = reconcile.onActualFrame
-        DispatchQueue.main.async {
-            callback(wid, actualRect)
-        }
     }
 }

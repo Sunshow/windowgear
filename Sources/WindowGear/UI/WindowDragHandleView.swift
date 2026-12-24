@@ -1,9 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// AppKit background drag surface placed behind empty header/tabbar regions.
-/// Uses global NSEvent.mouseLocation tracking so SwiftUI Buttons in front receive instant first-mouse clicks
-/// while dragging empty chrome moves the container + hosted window in 1:1 lockstep without ghosting.
+/// Empty regions behind the sidebar and tab bar controls.
 struct WindowDragHandleView: NSViewRepresentable {
     @ObservedObject var store: WorkspaceStore
 
@@ -19,90 +17,77 @@ struct WindowDragHandleView: NSViewRepresentable {
 
     final class DragSurfaceNSView: NSView {
         weak var store: WorkspaceStore?
-        private var pendingNativeWindowDrag = false
+        private var pendingNativeWindowDrag: NSEvent?
 
-        override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
-            true
-        }
-
-        override var mouseDownCanMoveWindow: Bool {
-            false
-        }
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+        override var mouseDownCanMoveWindow: Bool { false }
 
         override func mouseDown(with event: NSEvent) {
-            pendingNativeWindowDrag = false
-            guard let win = window, let store else { return }
-
+            pendingNativeWindowDrag = nil
+            guard let window, let store else { return }
             if event.clickCount >= 2 {
                 store.triggerZoomButton()
-                return
+            } else if store.shouldUseTransparentViewportCutout {
+                window.trackHostedMove(from: event, store: store)
+            } else {
+                // Defer until the first drag so a double click still zooms.
+                pendingNativeWindowDrag = event
             }
-
-            // When no external window is currently displayed in the transparent viewport cutout,
-            // defer to `mouseDragged` and hand off directly to macOS WindowServer (`win.performDrag`)
-            // so dragging is 100% native 120Hz compositor-driven while preserving reliable double-click zoom.
-            if !store.shouldUseTransparentViewportCutout {
-                pendingNativeWindowDrag = true
-                return
-            }
-
-            runHostedWindowLockstepDrag(in: win, store: store)
         }
 
         override func mouseDragged(with event: NSEvent) {
-            guard pendingNativeWindowDrag, let win = window else { return }
-            pendingNativeWindowDrag = false
-
-            if let store, store.shouldUseTransparentViewportCutout {
-                runHostedWindowLockstepDrag(in: win, store: store)
-            } else {
-                win.performDrag(with: event)
-            }
+            guard let down = pendingNativeWindowDrag else { return }
+            pendingNativeWindowDrag = nil
+            window?.performDrag(with: down)
         }
 
         override func mouseUp(with event: NSEvent) {
-            pendingNativeWindowDrag = false
+            pendingNativeWindowDrag = nil
         }
+    }
+}
 
-        private func runHostedWindowLockstepDrag(in win: NSWindow, store: WorkspaceStore) {
-            let startMouse = NSEvent.mouseLocation
-            let startFrame = win.frame
-            var didDrag = false
-            NSEvent.isMouseCoalescingEnabled = true
+extension NSWindow {
+    func trackHostedMove(from event: NSEvent, store: WorkspaceStore) {
+        trackContainerTransform(from: event, store: store) { initial, dx, dy in
+            var rect = initial
+            rect.origin = CGPoint(x: round(initial.minX + dx), y: round(initial.minY + dy))
+            store.updateInteractiveContainerMove(proposedContainerAppKitFrame: rect)
+        }
+    }
 
-            win.trackEvents(matching: [.leftMouseDragged, .leftMouseUp], timeout: NSEvent.foreverDuration, mode: .eventTracking) { trackedEvent, stop in
-                guard let trackedEvent else {
-                    stop.pointee = true
-                    return
-                }
-
-                switch trackedEvent.type {
-                case .leftMouseDragged:
-                    let currentMouse = NSEvent.mouseLocation
-                    let dx = currentMouse.x - startMouse.x
-                    let dy = currentMouse.y - startMouse.y
-                    if !didDrag {
-                        if hypot(dx, dy) < 1.0 {
-                            return
-                        }
-                        didDrag = true
-                        store.beginInteractiveContainerTransform()
-                    }
-                    var proposed = startFrame
-                    proposed.origin.x = round(startFrame.origin.x + dx)
-                    proposed.origin.y = round(startFrame.origin.y + dy)
-                    store.updateInteractiveContainerMove(proposedContainerAppKitFrame: proposed)
-
-                case .leftMouseUp:
-                    if didDrag {
-                        store.endInteractiveContainerTransform()
-                    }
-                    stop.pointee = true
-
-                default:
-                    break
-                }
+    /// Anchor to the original press, even if the main thread received it late.
+    /// Sample again at mouse-up so the final coalesced movement is never lost.
+    func trackContainerTransform(
+        from event: NSEvent, store: WorkspaceStore,
+        update: (CGRect, CGFloat, CGFloat) -> Void
+    ) {
+        let start = event.cgEvent?.unflippedLocation ?? convertPoint(toScreen: event.locationInWindow)
+        let initial = frame
+        var started = false
+        defer {
+            if started { store.endInteractiveContainerTransform() }
+        }
+        trackEvents(matching: [.leftMouseDragged, .leftMouseUp], timeout: NSEvent.foreverDuration,
+                    mode: .eventTracking) { tracked, stop in
+            guard let tracked else {
+                stop.pointee = true
+                return
             }
+            let released = tracked.type == .leftMouseUp
+            if released { stop.pointee = true }
+            // A fast flick can leave the pointer far beyond its release point
+            // by the time the event is delivered. During tracking use the
+            // latest pointer, then finish at the event's global coordinate.
+            let cursor = released ? (tracked.cgEvent?.unflippedLocation ?? NSEvent.mouseLocation) : NSEvent.mouseLocation
+            let dx = cursor.x - start.x
+            let dy = cursor.y - start.y
+            if !started {
+                guard tracked.type == .leftMouseDragged, hypot(dx, dy) >= 1 else { return }
+                started = true
+                store.beginInteractiveContainerTransform()
+            }
+            update(initial, dx, dy)
         }
     }
 }

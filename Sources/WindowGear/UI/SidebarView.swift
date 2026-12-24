@@ -488,7 +488,7 @@ struct SidebarView: View {
 
             if !store.allManagedWindows.isEmpty {
                 Button {
-                    store.releaseAllWindows(synchronously: false)
+                    store.releaseAllWindows()
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: "arrow.up.left.and.arrow.down.right")

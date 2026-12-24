@@ -2,6 +2,8 @@ import AppKit
 import SwiftUI
 
 struct AutoCapturePromptView: View {
+    static let cardSize = CGSize(width: 440, height: 112)
+
     @ObservedObject var store: WorkspaceStore
     @State private var dontAskAgainChecked: Bool = false
 
@@ -110,7 +112,7 @@ struct AutoCapturePromptView: View {
         }
         .padding(.horizontal, 15)
         .padding(.vertical, 13)
-        .frame(width: 440, height: 112)
+        .frame(width: Self.cardSize.width, height: Self.cardSize.height)
         .background(
             RoundedRectangle(cornerRadius: 12)
                 .fill(theme.promptBackground)

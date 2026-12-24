@@ -10,12 +10,15 @@ enum RecoveryStore {
         return dir.appendingPathComponent("managed_windows_recovery.json")
     }
 
-    static func saveSnapshot(_ windows: [ManagedWindow]) {
-        if windows.isEmpty {
+    static func saveSnapshot(_ windows: [ManagedWindow], preserving pending: [PersistedManagedWindowRecord]) {
+        saveRecords(pending + windows.map(PersistedManagedWindowRecord.init(from:)))
+    }
+
+    private static func saveRecords(_ records: [PersistedManagedWindowRecord]) {
+        if records.isEmpty {
             clearSnapshot()
             return
         }
-        let records = windows.map { PersistedManagedWindowRecord(from: $0) }
         guard let data = try? JSONEncoder().encode(records) else { return }
         try? data.write(to: recoveryFileURL, options: .atomic)
     }
@@ -39,24 +42,30 @@ enum RecoveryStore {
         guard AccessibilityBridge.isTrusted(prompt: false) else { return 0 }
 
         let persistedRecords = loadSnapshot()
+        guard rescueAllOffScreen || !persistedRecords.isEmpty else { return 0 }
         var byWindowID: [CGWindowID: PersistedManagedWindowRecord] = [:]
         for record in persistedRecords {
             byWindowID[record.windowID] = record
         }
 
-        let sections = AccessibilityBridge.discoverWindows(excludingPIDs: [selfPID])
+        let sections = AccessibilityBridge.discoverWindows(
+            excludingPIDs: [selfPID],
+            limitingToPIDs: rescueAllOffScreen ? nil : Set(persistedRecords.map(\.pid))
+        )
         var rescuedCount = 0
 
         for section in sections {
             for win in section.windows {
-                if let record = byWindowID[win.id] {
+                if let record = byWindowID[win.id], record.pid == win.pid,
+                   record.bundleIdentifier == win.bundleIdentifier {
                     let safeRect = ScreenCoordinateConverter.clampToVisibleScreen(record.originalFrame)
-                    AccessibilityBridge.setFrame(win.axElement, frame: safeRect)
-                    rescuedCount += 1
-                } else if rescueAllOffScreen || (!persistedRecords.isEmpty && ScreenCoordinateConverter.isEffectivelyOffScreen(win.frame)) {
-                    if ScreenCoordinateConverter.isEffectivelyOffScreen(win.frame) {
-                        let safeRect = ScreenCoordinateConverter.clampToVisibleScreen(win.frame)
-                        AccessibilityBridge.setFrame(win.axElement, frame: safeRect)
+                    if AccessibilityBridge.restoreFrame(win.axElement, frame: safeRect) {
+                        byWindowID.removeValue(forKey: win.id)
+                        rescuedCount += 1
+                    }
+                } else if rescueAllOffScreen && ScreenCoordinateConverter.isEffectivelyOffScreen(win.frame) {
+                    let safeRect = ScreenCoordinateConverter.clampToVisibleScreen(win.frame)
+                    if AccessibilityBridge.restoreFrame(win.axElement, frame: safeRect) {
                         rescuedCount += 1
                     }
                 }
@@ -64,7 +73,7 @@ enum RecoveryStore {
         }
 
         if !rescueAllOffScreen {
-            clearSnapshot()
+            saveRecords(byWindowID.values.filter { NSRunningApplication(processIdentifier: $0.pid) != nil })
         }
         return rescuedCount
     }

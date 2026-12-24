@@ -12,6 +12,7 @@ protocol ContainerWindowControlling: AnyObject {
     func setViewportCutout(quartzRect: CGRect?)
     func wrapContainerAroundViewport(quartzRect: CGRect, cutoutQuartzRect: CGRect?)
     func setDirectContainerFrame(_ appKitFrame: CGRect)
+    func beginPanelMove() -> PanelMove?
     func updateViewportPresentation()
     func updateAutoCapturePromptPresentation()
     func updateAppearance()
@@ -30,6 +31,7 @@ extension ContainerWindowControlling {
     }
 
     func updateAppearance() {}
+    func beginPanelMove() -> PanelMove? { nil }
 }
 
 enum ViewportOverlayTab: String, CaseIterable {
@@ -51,18 +53,27 @@ final class WorkspaceStore: ObservableObject {
     @Published private(set) var isAccessibilityTrusted: Bool
     @Published private(set) var appGroups: [AppGroup] = []
     @Published var selectedAppGroupID: String?
-    @Published var activeWindowID: CGWindowID?
+    @Published private(set) var activeWindowID: CGWindowID? {
+        didSet {
+            if activeWindowID == nil {
+                cancelWindowInteraction()
+                pendingParking.removeAll()
+                lastPresentedWindowID = nil
+            }
+        }
+    }
     @Published var isSidebarCollapsed: Bool = false {
         didSet {
             guard oldValue != isSidebarCollapsed else { return }
             containerController?.updateViewportPresentation()
             if let active = activeWindow, !isWindowPickerPresented {
-                activateAndOrderHostedWindow(active, previousWindow: nil, forceResize: true)
+                activateAndOrderHostedWindow(active, forceResize: true)
             }
         }
     }
     @Published var isWindowPickerPresented: Bool = false {
         didSet {
+            if isWindowPickerPresented { cancelWindowInteraction() }
             containerController?.updateViewportPresentation()
         }
     }
@@ -107,6 +118,15 @@ final class WorkspaceStore: ObservableObject {
     private var lastAppliedOriginByWindow: [CGWindowID: CGPoint] = [:]
     /// Last container frame applied during an interactive drag/resize gesture to deduplicate sub-pixel mouse events.
     private var lastInteractiveContainerFrame: CGRect?
+    private struct HostedTransform {
+        let window: ManagedWindow
+        let initialDisplay: CGRect?
+        var needsPlacement: Bool
+        var movedAcrossDisplays = false
+        var lastMove: CGRect?
+        var panelMove: PanelMove?
+    }
+    private var hostedTransform: HostedTransform?
     /// Cooldown timestamp preventing resize ping-pong when a remote stream window updates its own resolution externally.
     private var lastExternalAspectSyncAtByWindow: [CGWindowID: CFAbsoluteTime] = [:]
     /// Windows explicitly released by the user in this session (won't be re-sucked by live auto-capture).
@@ -116,22 +136,36 @@ final class WorkspaceStore: ObservableObject {
     private var logicalGroupCancellable: AnyCancellable?
     private var updateServiceCancellable: AnyCancellable?
 
-    private let frameSyncCoalescer = WindowFrameSyncCoalescer()
-    private let axMutationQueue = DispatchQueue(label: "com.sunshow.windowgear.ax-mutation", qos: .userInteractive)
+    private let windowDriver: any HostedWindowDriving
+    private var interaction: WindowInteraction?
+    /// Keep track of every outgoing tab, including intermediate selections that never finished raising.
+    private var pendingParking: Set<CGWindowID> = []
+    private var lastPresentedWindowID: CGWindowID?
+    // Serialize writes to the same window. A parked or unresponsive tab must
+    // never block the active tab's next move.
+    private var mutationQueues: [CGWindowID: DispatchQueue] = [:]
+    private var unrestored: [CGWindowID: ManagedWindow] = [:]
+    private var pendingRecovery: [PersistedManagedWindowRecord] = []
+    private var outstandingRestores = 0
+    private var isTerminating = false
+    private var quitReply: (() -> Void)?
+    private var quitTimer: Timer?
     private var activeWindowObserver: ActiveWindowAXObserver?
 
     private var permissionTimer: Timer?
     private var healthTimer: Timer?
+    private var isCheckingWindows = false
+    private var isCheckingLiveCapture = false
     private var workspaceObservers: [NSObjectProtocol] = []
     private var globalMouseMonitor: Any?
 
     private var isSwitchingWindow: Bool = false
     private var isInteractiveContainerDraggingOrResizing: Bool = false
     private var suppressAXMoveObserverUntil: CFAbsoluteTime = 0
-    private var postSwitchBurialGuardUntil: CFAbsoluteTime = 0
     private var isContainerMinimized: Bool = false
 
     init() {
+        self.windowDriver = SystemHostedWindowDriver()
         self.isInMemoryPreview = false
         self.appearanceDefaults = .standard
         let initialMode = AppearanceMode.load(from: .standard)
@@ -148,10 +182,7 @@ final class WorkspaceStore: ObservableObject {
         self.logicalGroupCancellable = logicalGroupStore.objectWillChange.sink { [weak self] _ in
             self?.objectWillChange.send()
         }
-        let updater = UpdateService { [weak self] in
-            self?.releaseAllWindows(synchronously: true)
-            NSApp.terminate(nil)
-        }
+        let updater = UpdateService { NSApp.terminate(nil) }
         updater.onNotice = { [weak self] msg in
             self?.showStatus(msg)
         }
@@ -181,9 +212,12 @@ final class WorkspaceStore: ObservableObject {
         editorContext: LogicalGroupEditorContext? = nil,
         statusMessage: String? = nil,
         previewUpdateStatus: UpdateStatus? = nil,
-        previewAppearanceMode: AppearanceMode = .dark
+        previewAppearanceMode: AppearanceMode = .dark,
+        windowDriver: any HostedWindowDriving = SystemHostedWindowDriver()
     ) {
         let tempDefaults = UserDefaults(suiteName: "com.sunshow.windowgear.preview.\(UUID().uuidString)") ?? .standard
+        self.windowDriver = windowDriver
+        self.lastPresentedWindowID = activeWindowID
         self.isInMemoryPreview = true
         self.appearanceDefaults = tempDefaults
         self.appearanceMode = previewAppearanceMode
@@ -289,7 +323,7 @@ final class WorkspaceStore: ObservableObject {
     }
 
     var shouldUseTransparentViewportCutout: Bool {
-        isAccessibilityTrusted && !isWindowPickerPresented && activeWindow != nil
+        !isTerminating && isAccessibilityTrusted && !isContainerMinimized && !isWindowPickerPresented && activeWindow != nil
     }
 
     /// True when the active window is aspect-locked and the current container viewport leaves visible letterbox/pillarbox margins.
@@ -325,21 +359,21 @@ final class WorkspaceStore: ObservableObject {
         updateService.startBackgroundChecks()
         let trusted = AccessibilityBridge.isTrusted(prompt: true)
         isAccessibilityTrusted = trusted
-        if trusted {
-            let rescued = RecoveryStore.rescueStrandedWindows(selfPID: selfPID, rescueAllOffScreen: false)
-            if rescued > 0 {
-                showStatus("已自动恢复上次未正常退出的 \(rescued) 个窗口位置")
-            }
-            performStartupAutoCaptureIfNeeded()
-        }
+        if trusted { performStartupAutoCaptureIfNeeded() }
     }
 
     func performStartupAutoCaptureIfNeeded() {
+        guard !isTerminating, !isInMemoryPreview else { return }
         guard isAccessibilityTrusted, !hasPerformedStartupAutoCapture else {
             refreshDiscoveredWindows()
             return
         }
         hasPerformedStartupAutoCapture = true
+        let rescued = RecoveryStore.rescueStrandedWindows(selfPID: selfPID)
+        pendingRecovery = RecoveryStore.loadSnapshot()
+        if rescued > 0 {
+            showStatus("已恢复上次退出时未能还原的 \(rescued) 个窗口")
+        }
 
         guard autoCaptureStore.hasAnyEnabledAutoCaptureRules || logicalGroupStore.hasAnyAutoCaptureGroups else {
             refreshDiscoveredWindows()
@@ -458,7 +492,7 @@ final class WorkspaceStore: ObservableObject {
         activeLogicalGroupEditor = nil
         isWindowPickerPresented = false
         if let active = activeWindow {
-            activateAndOrderHostedWindow(active, previousWindow: nil, forceResize: false)
+            activateAndOrderHostedWindow(active, forceResize: false)
         }
     }
 
@@ -471,7 +505,7 @@ final class WorkspaceStore: ObservableObject {
     }
 
     func refreshDiscoveredWindows() {
-        guard isAccessibilityTrusted else { return }
+        guard isAccessibilityTrusted, !isTerminating, !isInMemoryPreview else { return }
         isScanningWindows = true
         let excludedPIDs: Set<pid_t> = [selfPID]
         let excludedWIDs = managedWindowIDs
@@ -499,6 +533,7 @@ final class WorkspaceStore: ObservableObject {
             requestAccessibilityPermission()
             return
         }
+        guard !isTerminating else { return }
         manuallyReleasedWindowIDs.remove(discovered.id)
 
         guard !managedWindowIDs.contains(discovered.id) else {
@@ -510,7 +545,15 @@ final class WorkspaceStore: ObservableObject {
 
         containerController?.ensureContainerVisible()
 
-        let safeOriginalFrame = ScreenCoordinateConverter.clampToVisibleScreen(discovered.frame)
+        // A window may be recaptured while its previous restore is still in
+        // flight. Never replace its original frame with a parking coordinate.
+        let restoring = unrestored.removeValue(forKey: discovered.id)
+        let previous = pendingRecovery.first {
+            $0.windowID == discovered.id && $0.pid == discovered.pid && $0.bundleIdentifier == discovered.bundleIdentifier
+        }
+        pendingRecovery.removeAll { $0.windowID == discovered.id }
+        let original = restoring?.pid == discovered.pid ? restoring?.originalFrame : previous?.originalFrame
+        let safeOriginalFrame = ScreenCoordinateConverter.clampToVisibleScreen(original ?? discovered.frame)
         let aspectSourceSize = (discovered.frame.width > 10 && discovered.frame.height > 10)
             ? discovered.frame.size
             : safeOriginalFrame.size
@@ -545,12 +588,12 @@ final class WorkspaceStore: ObservableObject {
         )
 
         insertManagedWindow(managed)
-        RecoveryStore.saveSnapshot(allManagedWindows)
+        saveRecoverySnapshot()
 
         if activateImmediately {
             isWindowPickerPresented = false
             activeLogicalGroupEditor = nil
-            selectWindow(managed.id, forceResize: true, unminimizeTarget: discovered.isMinimized)
+            selectWindow(managed.id, forceResize: true)
             if isManualUserCapture {
                 let prefix = lockAspect ? "已等比收入" : "已收入"
                 showStatus("\(prefix)：\(managed.appName) - \(managed.title)")
@@ -558,11 +601,11 @@ final class WorkspaceStore: ObservableObject {
         } else {
             let parkingOrigin = ScreenCoordinateConverter.safeParkingOrigin()
             suppressAXObserver(for: 0.25)
-            axMutationQueue.async {
-                if discovered.isMinimized {
-                    AccessibilityBridge.unminimizeIfNeeded(managed.axElement)
+            // Already minimized tabs can stay asleep until they are actually selected.
+            if !discovered.isMinimized {
+                mutationQueue(for: managed.id).async {
+                    AccessibilityBridge.parkWindow(managed.axElement, at: parkingOrigin)
                 }
-                AccessibilityBridge.parkWindow(managed.axElement, at: parkingOrigin)
             }
         }
 
@@ -578,7 +621,20 @@ final class WorkspaceStore: ObservableObject {
             }
         }
 
-        refreshDiscoveredWindows()
+        // The picker already has this data. Re-scanning every application once
+        // per captured tab contends with the placement AX requests in batch captures.
+        if let index = discoveredSections.firstIndex(where: { $0.id == discovered.appGroupID }) {
+            let section = discoveredSections[index]
+            let remaining = section.windows.filter { $0.id != discovered.id }
+            if remaining.isEmpty {
+                discoveredSections.remove(at: index)
+            } else {
+                discoveredSections[index] = DiscoveredAppSection(
+                    id: section.id, pid: section.pid, appName: section.appName, icon: section.icon,
+                    isRemoteStreamApp: section.isRemoteStreamApp, windows: remaining
+                )
+            }
+        }
     }
 
     func captureAllWindows(in section: DiscoveredAppSection, isManualUserCapture: Bool = true) {
@@ -770,10 +826,12 @@ final class WorkspaceStore: ObservableObject {
         }
     }
 
-    func selectWindow(_ windowID: CGWindowID, forceResize: Bool = false, unminimizeTarget: Bool = false) {
-        guard let (group, targetWindow) = findWindow(windowID) else { return }
-
-        let previousWindow = (activeWindowID != windowID) ? activeWindow : nil
+    func selectWindow(_ windowID: CGWindowID, forceResize: Bool = false) {
+        guard !isTerminating, let (group, targetWindow) = findWindow(windowID) else { return }
+        if let previous = activeWindow, previous.id != windowID {
+            pendingParking.insert(previous.id)
+        }
+        pendingParking.remove(windowID)
 
         if isWindowPickerPresented {
             isWindowPickerPresented = false
@@ -785,12 +843,7 @@ final class WorkspaceStore: ObservableObject {
         containerController?.updateViewportPresentation()
         activeWindowObserver?.observe(window: targetWindow)
 
-        activateAndOrderHostedWindow(
-            targetWindow,
-            previousWindow: previousWindow,
-            forceResize: forceResize,
-            unminimizeTarget: unminimizeTarget
-        )
+        activateAndOrderHostedWindow(targetWindow, forceResize: forceResize)
     }
 
     func selectAdjacentTab(delta: Int) {
@@ -815,22 +868,9 @@ final class WorkspaceStore: ObservableObject {
         lastAppliedSizeByWindow.removeValue(forKey: windowID)
         lastAppliedOriginByWindow.removeValue(forKey: windowID)
         lastExternalAspectSyncAtByWindow.removeValue(forKey: windowID)
-        RecoveryStore.saveSnapshot(allManagedWindows)
-
-        let restoreFrame = ScreenCoordinateConverter.clampToVisibleScreen(removedWindow.originalFrame)
         let nextSelection = chooseFallbackWindow(afterRemovingFrom: group.id)
-
         suppressAXObserver(for: 0.3)
-        axMutationQueue.async {
-            AccessibilityBridge.setFrame(removedWindow.axElement, frame: restoreFrame)
-            if activateReleased {
-                AccessibilityBridge.raiseAndActivate(
-                    window: removedWindow.axElement,
-                    windowID: removedWindow.id,
-                    pid: removedWindow.pid
-                )
-            }
-        }
+        restoreWindows([removedWindow], activateReleased: activateReleased)
 
         if let next = nextSelection {
             selectWindow(next.id)
@@ -866,15 +906,8 @@ final class WorkspaceStore: ObservableObject {
             lastExternalAspectSyncAtByWindow.removeValue(forKey: win.id)
         }
         lastSelectedWindowByGroup.removeValue(forKey: groupID)
-        RecoveryStore.saveSnapshot(allManagedWindows)
-
         suppressAXObserver(for: 0.35)
-        axMutationQueue.async {
-            for win in windowsToRestore {
-                let restoreFrame = ScreenCoordinateConverter.clampToVisibleScreen(win.originalFrame)
-                AccessibilityBridge.setFrame(win.axElement, frame: restoreFrame)
-            }
-        }
+        restoreWindows(windowsToRestore)
 
         if selectedAppGroupID == groupID {
             if let fallbackGroup = appGroups.first(where: { !$0.windows.isEmpty }) {
@@ -890,13 +923,10 @@ final class WorkspaceStore: ObservableObject {
         showStatus("已释放「\(targetGroup.appName)」的全部窗口")
     }
 
-    func releaseAllWindows(synchronously: Bool = false) {
-        let windowsToRestore = allManagedWindows
-        if !synchronously {
-            for win in windowsToRestore {
-                manuallyReleasedWindowIDs.insert(win.id)
-            }
-        }
+    func releaseAllWindows() {
+        let windows = allManagedWindows
+        guard !windows.isEmpty else { return }
+        manuallyReleasedWindowIDs.formUnion(windows.map(\.id))
         manualWindowGroupOverrides.removeAll()
         appGroups.removeAll()
         lastSelectedWindowByGroup.removeAll()
@@ -906,28 +936,101 @@ final class WorkspaceStore: ObservableObject {
         selectedAppGroupID = nil
         activeWindowID = nil
         activeWindowObserver?.stop()
-        RecoveryStore.clearSnapshot()
-        if !synchronously {
-            rebuildAppGroupsPreservingOrder()
-        }
+        rebuildAppGroupsPreservingOrder()
         containerController?.updateViewportPresentation()
+        restoreWindows(windows)
+        refreshDiscoveredWindows()
+        showStatus("正在将 \(windows.count) 个窗口恢复到原布局")
+    }
 
-        guard !windowsToRestore.isEmpty else { return }
+    private func mutationQueue(for id: CGWindowID) -> DispatchQueue {
+        if let queue = mutationQueues[id] { return queue }
+        let queue = DispatchQueue(label: "com.sunshow.windowgear.ax.\(id)", qos: .userInteractive)
+        mutationQueues[id] = queue
+        return queue
+    }
 
-        let restoreWork: @Sendable () -> Void = {
-            for win in windowsToRestore {
-                let restoreFrame = ScreenCoordinateConverter.clampToVisibleScreen(win.originalFrame)
-                AccessibilityBridge.setFrame(win.axElement, frame: restoreFrame)
+    private func saveRecoverySnapshot() {
+        guard !isInMemoryPreview, !isTerminating else { return }
+        RecoveryStore.saveSnapshot(allManagedWindows + Array(unrestored.values), preserving: pendingRecovery)
+    }
+
+    private func restoreWindows(_ windows: [ManagedWindow], activateReleased: Bool = false) {
+        for window in windows {
+            let frame = ScreenCoordinateConverter.clampToVisibleScreen(window.originalFrame)
+            unrestored[window.id] = window
+            outstandingRestores += 1
+            mutationQueue(for: window.id).async { [weak self, windowDriver] in
+                let restored = windowDriver.restore(window, to: frame)
+                if restored && activateReleased {
+                    AccessibilityBridge.raiseAndActivate(window: window.axElement, windowID: window.id, pid: window.pid)
+                }
+                // AppKit can be in its modal termination loop while we restore.
+                RunLoop.main.perform(inModes: [.common, .modalPanel]) { [weak self] in
+                    MainActor.assumeIsolated {
+                        self?.restoreFinished(window, restored: restored)
+                    }
+                }
             }
         }
+    }
 
-        if synchronously {
-            restoreWork()
-        } else {
-            axMutationQueue.async(execute: restoreWork)
-            refreshDiscoveredWindows()
-            showStatus("已释放全部 \(windowsToRestore.count) 个窗口并恢复原布局")
+    private func restoreFinished(_ window: ManagedWindow, restored: Bool) {
+        if unrestored[window.id]?.capturedAt == window.capturedAt {
+            if restored { unrestored.removeValue(forKey: window.id) }
+            mutationQueues.removeValue(forKey: window.id)
         }
+        outstandingRestores -= 1
+        guard outstandingRestores == 0 else { return }
+        if isTerminating {
+            finishTermination()
+        } else {
+            saveRecoverySnapshot()
+            if !unrestored.isEmpty { showStatus("有窗口未响应，已保留恢复记录") }
+        }
+    }
+
+    /// Call onReady exactly once, after restores finish or the remaining
+    /// recovery records are saved. Only a deferred termination needs a reply.
+    func prepareForTermination(
+        timeout: TimeInterval = 0.75,
+        onReady: @escaping () -> Void = {},
+        reply: @escaping () -> Void
+    ) -> Bool {
+        guard !isTerminating else { return quitReply != nil }
+        isTerminating = true
+        permissionTimer?.invalidate()
+        healthTimer?.invalidate()
+        cancelWindowInteraction()
+        activeWindowObserver?.stop()
+        if let monitor = globalMouseMonitor { NSEvent.removeMonitor(monitor) }
+        for observer in workspaceObservers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
+
+        restoreWindows(allManagedWindows)
+        guard outstandingRestores > 0 else {
+            onReady()
+            return false
+        }
+        quitReply = {
+            onReady()
+            reply()
+        }
+        let timer = Timer(timeInterval: timeout, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.finishTermination() }
+        }
+        quitTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+        RunLoop.main.add(timer, forMode: .modalPanel)
+        return true
+    }
+
+    private func finishTermination() {
+        guard let reply = quitReply else { return }
+        quitReply = nil
+        quitTimer?.invalidate()
+        quitTimer = nil
+        if !isInMemoryPreview { RecoveryStore.saveSnapshot(Array(unrestored.values), preserving: pendingRecovery) }
+        reply()
     }
 
     func closeUnderlyingApplicationWindow(_ windowID: CGWindowID) {
@@ -936,13 +1039,13 @@ final class WorkspaceStore: ObservableObject {
         lastAppliedSizeByWindow.removeValue(forKey: windowID)
         lastAppliedOriginByWindow.removeValue(forKey: windowID)
         lastExternalAspectSyncAtByWindow.removeValue(forKey: windowID)
-        RecoveryStore.saveSnapshot(allManagedWindows)
+        saveRecoverySnapshot()
 
         let nextSelection = chooseFallbackWindow(afterRemovingFrom: group.id)
         suppressAXObserver(for: 0.35)
-        axMutationQueue.async {
-            let safeRect = ScreenCoordinateConverter.clampToVisibleScreen(target.originalFrame)
-            AccessibilityBridge.setFrame(target.axElement, frame: safeRect)
+        let safeRect = ScreenCoordinateConverter.clampToVisibleScreen(target.originalFrame)
+        mutationQueue(for: target.id).async {
+            AccessibilityBridge.restoreFrame(target.axElement, frame: safeRect)
             AccessibilityBridge.raiseAndActivate(window: target.axElement, windowID: target.id, pid: target.pid)
             AccessibilityBridge.closeWindow(target.axElement)
         }
@@ -960,7 +1063,7 @@ final class WorkspaceStore: ObservableObject {
 
     func emergencyRescueAllOffScreenWindows() {
         let pid = selfPID
-        releaseAllWindows(synchronously: false)
+        releaseAllWindows()
         Task.detached(priority: .userInitiated) {
             let rescued = RecoveryStore.rescueStrandedWindows(selfPID: pid, rescueAllOffScreen: true)
             await MainActor.run { [weak self] in
@@ -972,231 +1075,239 @@ final class WorkspaceStore: ObservableObject {
 
     // MARK: - Lockstep Interactive Container Drag & Resize
 
-    func beginInteractiveContainerTransform() {
-        isInteractiveContainerDraggingOrResizing = true
+    private func cancelWindowInteraction() {
+        interaction?.cancel()
+        if !isTerminating { commitTrackedPanelMove() }
+        interaction = nil
+        isSwitchingWindow = false
+        isInteractiveContainerDraggingOrResizing = false
         lastInteractiveContainerFrame = nil
-        suppressAXObserver(for: 0.5)
-        ScreenCoordinateConverter.refreshCachedScreens()
-        if let active = activeWindow, shouldUseTransparentViewportCutout {
-            containerController?.orderContainerAbove(windowID: active.id)
+        hostedTransform = nil
+    }
+
+    private func commitTrackedPanelMove() {
+        guard let transform = hostedTransform, let panel = transform.panelMove, let frame = transform.lastMove else { return }
+        // The pointer may have returned to the original AppKit frame, in which
+        // case setFrameOrigin alone is a no-op even though the panel moved.
+        _ = panel.positionPanel(frame)
+        containerController?.setDirectContainerFrame(frame)
+    }
+
+    private func startWindowInteraction() -> WindowInteraction {
+        cancelWindowInteraction()
+        let next = WindowInteraction(queue: mutationQueue(for: activeWindowID ?? kCGNullWindowID))
+        interaction = next
+        return next
+    }
+
+    func beginInteractiveContainerTransform() {
+        guard !isTerminating else { return }
+        let interruptedSwitch = lastPresentedWindowID != activeWindowID || !pendingParking.isEmpty
+        let gesture = startWindowInteraction()
+        isInteractiveContainerDraggingOrResizing = true
+        guard shouldUseTransparentViewportCutout, let active = activeWindow else { return }
+        let screens = ScreenCoordinateConverter.allScreensInQuartz()
+        let initial = containerController?.viewportQuartzRect() ?? .zero
+        let center = CGPoint(x: initial.midX, y: initial.midY)
+        hostedTransform = HostedTransform(
+            window: active, initialDisplay: screens.count > 1 ? screens.first { $0.contains(center) } : nil,
+            needsPlacement: interruptedSwitch
+        )
+
+        // Don't put a focus request ahead of the first move for an already visible host.
+        if windowDriver.frontmostPID != active.pid {
+            windowDriver.activate(active)
+            containerController?.keepContainerFrontNonActivating()
+            gesture.perform { [windowDriver] in
+                if gesture.mayRaise { windowDriver.raise(active, focus: false) }
+            }
         }
     }
 
     func updateInteractiveContainerMove(proposedContainerAppKitFrame: CGRect) {
         guard let controller = containerController else { return }
-        let clampedContainerFrame = controller.clampContainerAppKitFrameToScreenTop(proposedContainerAppKitFrame)
-
-        if let prev = lastInteractiveContainerFrame,
-           abs(prev.origin.x - clampedContainerFrame.origin.x) <= 0.25,
-           abs(prev.origin.y - clampedContainerFrame.origin.y) <= 0.25,
-           abs(prev.width - clampedContainerFrame.width) <= 0.5,
-           abs(prev.height - clampedContainerFrame.height) <= 0.5 {
-            return
-        }
-        lastInteractiveContainerFrame = clampedContainerFrame
-
-        // Move our own container panel immediately on the main thread via `setFrameOrigin` (0ms cursor latency, zero layout/redraw).
-        controller.setDirectContainerFrame(clampedContainerFrame)
-
-        guard shouldUseTransparentViewportCutout, let active = activeWindow else {
-            return
-        }
-
-        suppressAXObserver(for: 0.35)
-        let desiredViewportQuartz = controller.viewportQuartzRect(forContainerAppKitFrame: clampedContainerFrame)
-        let isAspectLocked = active.isAspectRatioLocked
-        let desiredHostedQuartz = isAspectLocked
-            ? ScreenCoordinateConverter.aspectFitRect(in: desiredViewportQuartz, aspectRatio: active.preferredAspectRatio)
-            : desiredViewportQuartz
-        let offsetX = desiredHostedQuartz.origin.x - desiredViewportQuartz.origin.x
-        let offsetY = desiredHostedQuartz.origin.y - desiredViewportQuartz.origin.y
-        let cachedSize = lastAppliedSizeByWindow[active.id] ?? desiredHostedQuartz.size
-        lastAppliedOriginByWindow[active.id] = desiredHostedQuartz.origin
-
-        // Only pay for a second `copyPosition` IPC readback when dragging near screen edges where macOS might clamp the window.
-        let needsBoundaryClampReadback = ScreenCoordinateConverter.mightHitWindowServerPositionClamp(desiredHostedQuartz)
-        let clampCallback: (@MainActor @Sendable (CGWindowID, CGRect) -> Void)?
-        if needsBoundaryClampReadback {
-            clampCallback = { [weak self] wid, actualHostedQuartz in
-                guard let self, self.activeWindowID == wid, self.shouldUseTransparentViewportCutout else { return }
-                let clampedX = abs(actualHostedQuartz.origin.x - desiredHostedQuartz.origin.x) > 1.0
-                let clampedY = abs(actualHostedQuartz.origin.y - desiredHostedQuartz.origin.y) > 1.0
-                guard clampedX || clampedY else { return }
-
-                self.lastAppliedOriginByWindow[wid] = actualHostedQuartz.origin
-                self.suppressAXObserver(for: 0.25)
-                let liveVP = self.containerController?.viewportQuartzRect() ?? desiredViewportQuartz
-                var correctedVP = liveVP
-                if clampedX {
-                    correctedVP.origin.x = actualHostedQuartz.origin.x - offsetX
-                }
-                if clampedY {
-                    correctedVP.origin.y = actualHostedQuartz.origin.y - offsetY
-                }
-                let correctedCutout: CGRect? = isAspectLocked
-                    ? CGRect(
-                        x: correctedVP.origin.x + offsetX,
-                        y: correctedVP.origin.y + offsetY,
-                        width: actualHostedQuartz.width,
-                        height: actualHostedQuartz.height
-                    )
-                    : nil
-                self.containerController?.wrapContainerAroundViewport(
-                    quartzRect: correctedVP,
-                    cutoutQuartzRect: correctedCutout
-                )
-            }
-        } else {
-            clampCallback = nil
-        }
-
-        frameSyncCoalescer.schedule(
-            WindowFrameSyncCoalescer.SyncJob(
-                element: active.axElement,
-                windowID: active.id,
-                targetRect: desiredHostedQuartz,
-                cachedSize: cachedSize,
-                positionOnly: true,
-                verifyActualPosition: needsBoundaryClampReadback,
-                onAppliedActualFrame: clampCallback
-            )
-        )
+        let clamped = controller.clampContainerAppKitFrameToScreenTop(proposedContainerAppKitFrame)
+        updateInteractiveContainerFrame(clamped, resizing: false)
     }
 
     func updateInteractiveContainerResize(proposedContainerAppKitFrame: CGRect) {
-        guard let controller = containerController else { return }
+        updateInteractiveContainerFrame(proposedContainerAppKitFrame, resizing: true)
+    }
 
+    private func updateInteractiveContainerFrame(_ frame: CGRect, resizing: Bool) {
+        guard isInteractiveContainerDraggingOrResizing,
+              let gesture = interaction, let controller = containerController else { return }
         if let prev = lastInteractiveContainerFrame,
-           abs(prev.origin.x - proposedContainerAppKitFrame.origin.x) <= 0.25,
-           abs(prev.origin.y - proposedContainerAppKitFrame.origin.y) <= 0.25,
-           abs(prev.width - proposedContainerAppKitFrame.width) <= 0.5,
-           abs(prev.height - proposedContainerAppKitFrame.height) <= 0.5 {
+           abs(prev.origin.x - frame.origin.x) <= 0.25, abs(prev.origin.y - frame.origin.y) <= 0.25,
+           abs(prev.width - frame.width) <= 0.5, abs(prev.height - frame.height) <= 0.5 {
             return
         }
-        lastInteractiveContainerFrame = proposedContainerAppKitFrame
+        lastInteractiveContainerFrame = frame
 
-        guard shouldUseTransparentViewportCutout, let active = activeWindow else {
-            controller.setDirectContainerFrame(proposedContainerAppKitFrame)
+        guard let active = hostedTransform?.window else {
+            controller.setDirectContainerFrame(frame)
             return
         }
 
-        suppressAXObserver(for: 0.4)
-        let desiredViewportQuartz = controller.viewportQuartzRect(forContainerAppKitFrame: proposedContainerAppKitFrame)
-        let isAspectLocked = active.isAspectRatioLocked
-        let desiredHostedQuartz = isAspectLocked
-            ? ScreenCoordinateConverter.aspectFitRect(in: desiredViewportQuartz, aspectRatio: active.preferredAspectRatio)
-            : desiredViewportQuartz
-        let knownOrigin = lastAppliedOriginByWindow[active.id]
+        let viewport = controller.viewportQuartzRect(forContainerAppKitFrame: frame)
+        var hosted = active.hostedFrame(in: viewport)
+        var panelFrame = frame
+        let change: HostedFrameChange
+        if resizing {
+            hostedTransform?.needsPlacement = true
+            let keepOrigin = lastAppliedOriginByWindow[active.id] == hosted.origin
+            if !keepOrigin { lastAppliedOriginByWindow[active.id] = nil }
+            change = .resize(keepOrigin: keepOrigin)
+        } else {
+            change = .move
+            let origin = ScreenCoordinateConverter.constrainedHostedOrigin(hosted)
+            panelFrame = frame.offsetBy(dx: origin.x - hosted.minX, dy: hosted.minY - origin.y)
+            hosted.origin = origin
+            if hostedTransform?.lastMove == nil {
+                hostedTransform?.panelMove = controller.beginPanelMove()
+            }
+            hostedTransform?.lastMove = panelFrame
+            if let display = hostedTransform?.initialDisplay, !display.contains(hosted) {
+                hostedTransform?.movedAcrossDisplays = true
+            }
+        }
 
-        frameSyncCoalescer.schedule(
-            WindowFrameSyncCoalescer.SyncJob(
-                element: active.axElement,
-                windowID: active.id,
-                targetRect: desiredHostedQuartz,
-                cachedSize: nil,
-                cachedOrigin: knownOrigin,
-                positionOnly: false,
-                onAppliedActualFrame: { [weak self] wid, actualHostedQuartz in
-                    guard let self, self.activeWindowID == wid, self.shouldUseTransparentViewportCutout else { return }
-                    self.lastAppliedSizeByWindow[wid] = actualHostedQuartz.size
-                    self.lastAppliedOriginByWindow[wid] = actualHostedQuartz.origin
-                    self.suppressAXObserver(for: 0.25)
-                    if isAspectLocked {
-                        let resolvedViewport = Self.resolveViewportAroundAspectLockedWindow(
-                            desiredViewport: desiredViewportQuartz,
-                            desiredHosted: desiredHostedQuartz,
-                            actualHosted: actualHostedQuartz
-                        )
-                        self.containerController?.wrapContainerAroundViewport(
-                            quartzRect: resolvedViewport,
-                            cutoutQuartzRect: actualHostedQuartz
-                        )
-                    } else {
-                        self.containerController?.wrapContainerAroundViewport(
-                            quartzRect: actualHostedQuartz,
-                            cutoutQuartzRect: nil
-                        )
+        if !resizing, let panel = hostedTransform?.panelMove {
+            gesture.scheduleFrame { [weak self, windowDriver, panelFrame, hosted] in
+                windowDriver.apply(hosted, to: active, change: .move)
+                panel.waitForOrigin(hosted.origin, of: active.id, gesture: gesture)
+                guard gesture.isTracking else { return }
+                gesture.whileTracking { [weak self] in
+                    guard let self, self.hostedTransform?.panelMove != nil else { return }
+                    if !panel.positionPanel(panelFrame) {
+                        self.hostedTransform?.panelMove = nil
+                        self.containerController?.setDirectContainerFrame(panelFrame)
                     }
                 }
+            }
+            return
+        }
+
+        // AppKit fallback for resized panels, attached children or unavailable APIs.
+        gesture.scheduleFrame { [windowDriver, hosted] in
+            windowDriver.apply(hosted, to: active, change: change)
+        }
+        if resizing {
+            controller.wrapContainerAroundViewport(
+                quartzRect: viewport, cutoutQuartzRect: active.isAspectRatioLocked ? hosted : nil
             )
-        )
+        } else {
+            controller.setDirectContainerFrame(panelFrame)
+        }
     }
 
     func endInteractiveContainerTransform() {
+        guard isInteractiveContainerDraggingOrResizing, let gesture = interaction else { return }
+        gesture.endTracking()
         isInteractiveContainerDraggingOrResizing = false
         lastInteractiveContainerFrame = nil
-        suppressAXObserver(for: 0.35)
-        guard let active = activeWindow,
-              shouldUseTransparentViewportCutout,
-              let controller = containerController else {
+        defer { hostedTransform = nil }
+        guard let transform = hostedTransform, let controller = containerController else { return }
+        commitTrackedPanelMove()
+        let active = transform.window
+        let viewport = transform.lastMove.map { controller.viewportQuartzRect(forContainerAppKitFrame: $0) }
+            ?? controller.viewportQuartzRect()
+        isSwitchingWindow = true
+        if transform.needsPlacement || transform.lastMove == nil {
+            verifyPlacement(of: active, viewport: viewport, interaction: gesture)
             return
         }
 
-        controller.orderContainerAbove(windowID: active.id)
-
-        let expectedViewport = controller.viewportQuartzRect()
-        let isAspectLocked = active.isAspectRatioLocked
-        let expectedHosted = isAspectLocked
-            ? ScreenCoordinateConverter.aspectFitRect(in: expectedViewport, aspectRatio: active.preferredAspectRatio)
-            : expectedViewport
-        let offsetX = expectedHosted.origin.x - expectedViewport.origin.x
-        let offsetY = expectedHosted.origin.y - expectedViewport.origin.y
-        let fallbackSize = lastAppliedSizeByWindow[active.id] ?? expectedHosted.size
-
-        // One final serialized post-drag position check ensures 100% flush alignment even if the target app clamped or lagged.
-        frameSyncCoalescer.scheduleReconcile(
-            WindowFrameSyncCoalescer.ReconcileJob(
-                element: active.axElement,
-                windowID: active.id,
-                fallbackSize: fallbackSize,
-                onActualFrame: { [weak self] wid, actualHostedQuartz in
-                    guard let self,
-                          !self.isInteractiveContainerDraggingOrResizing,
-                          !self.isSwitchingWindow,
-                          self.activeWindowID == wid,
-                          self.shouldUseTransparentViewportCutout else {
-                        return
-                    }
-                    self.lastAppliedOriginByWindow[wid] = actualHostedQuartz.origin
-                    let dx = abs(actualHostedQuartz.origin.x - expectedHosted.origin.x)
-                    let dy = abs(actualHostedQuartz.origin.y - expectedHosted.origin.y)
-                    if dx > 1.0 || dy > 1.0 {
-                        self.suppressAXObserver(for: 0.25)
-                        if isAspectLocked {
-                            let reconciledVP = CGRect(
-                                x: actualHostedQuartz.origin.x - offsetX,
-                                y: actualHostedQuartz.origin.y - offsetY,
-                                width: expectedViewport.width,
-                                height: expectedViewport.height
-                            )
-                            self.containerController?.wrapContainerAroundViewport(
-                                quartzRect: reconciledVP,
-                                cutoutQuartzRect: actualHostedQuartz
-                            )
-                        } else {
-                            self.containerController?.wrapContainerAroundViewport(
-                                quartzRect: actualHostedQuartz,
-                                cutoutQuartzRect: nil
-                            )
-                        }
-                    }
-                    self.containerController?.orderContainerAbove(windowID: wid)
+        // The mouse-up target is authoritative. Both AppKit and the other app
+        // can deliver a move from a previous display after reporting success.
+        let final = active.hostedFrame(in: viewport)
+        gesture.inspect { [weak self, windowDriver] in
+            let actual = windowDriver.placement(of: active)
+            if actual?.matches(final) != true {
+                gesture.perform {
+                    if gesture.mayRaise { windowDriver.apply(final, to: active, change: .move) }
                 }
-            )
-        )
+            }
+            gesture.onMain { [weak self] in
+                guard let self else { return }
+                self.isSwitchingWindow = false
+                self.lastAppliedOriginByWindow[active.id] = final.origin
+                self.suppressAXObserver(for: 0.08)
+                if transform.movedAcrossDisplays, let panel = transform.lastMove {
+                    self.checkDisplayTransition(of: active, panel: panel, viewport: viewport, gesture: gesture)
+                }
+            }
+        }
+        checkDragOrder(of: active, at: final, gesture: gesture)
+    }
+
+    /// A display change may replay old positions on either side of the cutout.
+    /// Space out checks from the previous completion, so a busy window cannot
+    /// accumulate a backlog. An external click or new gesture ends the checks.
+    private func checkDisplayTransition(
+        of window: ManagedWindow, panel: CGRect, viewport: CGRect, gesture: WindowInteraction, attempt: Int = 0
+    ) {
+        guard gesture.mayRaise else { return }
+        let delays = [0.08, 0.32, 0.72, 0.65]
+        let final = window.hostedFrame(in: viewport)
+        suppressAXObserver(for: delays[attempt] + 0.15)
+        gesture.inspect(after: delays[attempt]) { [weak self, windowDriver] in
+            guard gesture.mayRaise else { return }
+            let moved = windowDriver.placement(of: window)?.matches(final) != true
+            gesture.onMain { [weak self] in
+                guard let self, gesture.mayRaise, let controller = self.containerController else { return }
+                let panelMoved = controller.viewportQuartzRect().origin != viewport.origin
+                if moved {
+                    gesture.perform {
+                        if gesture.mayRaise { windowDriver.apply(final, to: window, change: .move) }
+                    }
+                }
+                if panelMoved { controller.setDirectContainerFrame(panel) }
+                if attempt < 2 || (attempt + 1 < delays.count && (moved || panelMoved)) {
+                    self.checkDisplayTransition(of: window, panel: panel, viewport: viewport,
+                                                gesture: gesture, attempt: attempt + 1)
+                } else {
+                    self.checkDragOrder(of: window, at: final, gesture: gesture)
+                }
+            }
+        }
+    }
+
+    private func checkDragOrder(of window: ManagedWindow, at frame: CGRect, gesture: WindowInteraction) {
+        // Give the compositor time to commit the last position. No ordering
+        // work runs on the mouse-up path or survives a new gesture or click.
+        gesture.perform(after: 0.04) { [weak self] in
+            gesture.onMain { [weak self] in
+                guard let self, gesture.mayRaise else { return }
+                if self.windowDriver.isExposed(window, at: frame, ignoring: []) {
+                    // The host can be visible while covering the panel's controls.
+                    // Reassert the panel's order without activating either app.
+                    self.containerController?.keepContainerFrontNonActivating()
+                    return
+                }
+                self.windowDriver.activate(window)
+                gesture.perform { [weak self, windowDriver = self.windowDriver] in
+                    guard gesture.mayRaise else { return }
+                    windowDriver.raise(window, focus: true)
+                    gesture.onMain { [weak self] in
+                        if gesture.mayRaise { self?.containerController?.keepContainerFrontNonActivating() }
+                    }
+                }
+            }
+        }
     }
 
     func applyProgrammaticContainerFrame(_ targetContainerAppKitFrame: CGRect) {
         guard let controller = containerController else { return }
         controller.setDirectContainerFrame(targetContainerAppKitFrame)
         if let active = activeWindow, shouldUseTransparentViewportCutout {
-            activateAndOrderHostedWindow(active, previousWindow: nil, forceResize: true)
+            activateAndOrderHostedWindow(active, forceResize: true)
         }
     }
 
     func realignActiveWindowAndFocus() {
         guard let active = activeWindow else { return }
-        activateAndOrderHostedWindow(active, previousWindow: nil, forceResize: true)
+        activateAndOrderHostedWindow(active, forceResize: true)
     }
 
     // MARK: - Aspect Ratio Preservation (Remote Stream Compatibility)
@@ -1231,7 +1342,7 @@ final class WorkspaceStore: ObservableObject {
         }
 
         if activeWindowID == windowID && !isWindowPickerPresented {
-            activateAndOrderHostedWindow(win, previousWindow: nil, forceResize: true)
+            activateAndOrderHostedWindow(win, forceResize: true)
         } else {
             containerController?.updateViewportPresentation()
         }
@@ -1268,7 +1379,7 @@ final class WorkspaceStore: ObservableObject {
         )
         suppressAXObserver(for: 0.45)
         controller.wrapContainerAroundViewport(quartzRect: snappedVP, cutoutQuartzRect: snappedVP)
-        activateAndOrderHostedWindow(win, previousWindow: nil, forceResize: true)
+        activateAndOrderHostedWindow(win, forceResize: true)
         showStatus("容器已贴合窗口原始比例")
     }
 
@@ -1823,18 +1934,23 @@ final class WorkspaceStore: ObservableObject {
 
     func containerWillMinimize() {
         isContainerMinimized = true
-        guard let active = activeWindow else { return }
+        cancelWindowInteraction()
+        if let activeWindowID { pendingParking.insert(activeWindowID) }
+        let windows = allManagedWindows.filter { pendingParking.contains($0.id) }
+        pendingParking.removeAll()
         let parkingOrigin = ScreenCoordinateConverter.safeParkingOrigin()
-        suppressAXObserver(for: 0.35)
-        axMutationQueue.async {
-            AccessibilityBridge.parkWindow(active.axElement, at: parkingOrigin)
+        for window in windows {
+            mutationQueue(for: window.id).async { [windowDriver] in
+                windowDriver.apply(CGRect(origin: parkingOrigin, size: .zero), to: window, change: .move)
+            }
         }
     }
 
     func containerDidDeminiaturize() {
         isContainerMinimized = false
+        containerController?.updateViewportPresentation()
         if let active = activeWindow, !isWindowPickerPresented {
-            activateAndOrderHostedWindow(active, previousWindow: nil, forceResize: true)
+            activateAndOrderHostedWindow(active, forceResize: true)
         }
     }
 
@@ -1870,160 +1986,169 @@ final class WorkspaceStore: ObservableObject {
         return resolved
     }
 
-    private func activateAndOrderHostedWindow(
-        _ target: ManagedWindow,
-        previousWindow: ManagedWindow?,
-        forceResize: Bool = false,
-        unminimizeTarget: Bool = false
+    private func activateAndOrderHostedWindow(_ target: ManagedWindow, forceResize: Bool = false) {
+        guard shouldUseTransparentViewportCutout, activeWindowID == target.id,
+              let controller = containerController else { return }
+        let replacingPendingSelection = isSwitchingWindow
+        let operation = startWindowInteraction()
+        let viewport = controller.viewportQuartzRect()
+        isSwitchingWindow = true
+
+        // Also clear the previous tab's explicit matte when switching to a free-size window.
+        controller.setViewportCutout(quartzRect: target.isAspectRatioLocked ? target.hostedFrame(in: viewport) : nil)
+        if !replacingPendingSelection { controller.keepContainerFrontNonActivating() }
+        placeAndRaise(target, viewport: viewport, interaction: operation,
+                      knownSize: forceResize ? nil : lastAppliedSizeByWindow[target.id],
+                      delay: replacingPendingSelection ? 1.0 / 60 : 0)
+    }
+
+    private func placeAndRaise(
+        _ target: ManagedWindow, viewport: CGRect, interaction: WindowInteraction,
+        knownSize: CGSize?, retry: Bool = false, delay: TimeInterval = 0
+    ) {
+        let desired = target.hostedFrame(in: viewport)
+        // If rapid switching supersedes a pending selection, skip intermediate
+        // tabs before sending expensive unminimize, focus and resize requests.
+        interaction.perform(after: delay) { [weak self, windowDriver] in
+            windowDriver.apply(desired, to: target, change: .present(knownSize: knownSize))
+            if interaction.mayRaise { windowDriver.raise(target, focus: true) }
+            interaction.onMain { [weak self] in
+                guard let self else { return }
+                if interaction.mayRaise {
+                    self.windowDriver.activate(target)
+                    // Activation can also raise other windows belonging to this process.
+                    interaction.perform {
+                        if interaction.mayRaise { windowDriver.raise(target, focus: false) }
+                    }
+                }
+                self.verifyPlacement(of: target, viewport: viewport, interaction: interaction, attempt: retry ? 2 : 0)
+            }
+        }
+    }
+
+    /// WindowServer can lag behind AX, especially while unminimizing. Allow a short
+    /// settle, then retry once without the size cache. No sleeps on the AX queue.
+    private func verifyPlacement(
+        of target: ManagedWindow, viewport: CGRect, interaction: WindowInteraction, attempt: Int = 0
+    ) {
+        let desired = target.hostedFrame(in: viewport)
+        // A window can report the requested AX frame before the Dock finishes
+        // unminimizing it. Keep the old surface until hit testing catches up.
+        let delays: [TimeInterval] = [1.0 / 60, 0.045, 0.08, 0.18, 0.32, 0.55]
+        // Outgoing tabs intentionally cover the viewport until the replacement
+        // is in place. The follow-up check includes them after parking.
+        let outgoing = pendingParking
+        interaction.inspect(after: delays[attempt]) { [weak self, windowDriver] in
+            let placement = windowDriver.placement(of: target)
+            interaction.onMain { [weak self] in
+                guard let self, self.activeWindowID == target.id, self.shouldUseTransparentViewportCutout else { return }
+                if let placement, placement.canDisplay(in: desired),
+                   !interaction.mayRaise || ((placement.matches(desired) || attempt >= 2) &&
+                        windowDriver.isExposed(target, at: placement.frame, ignoring: outgoing)) {
+                    self.finishPresentation(of: target, viewport: viewport, actual: placement.frame, interaction: interaction)
+                    if attempt < 2 && interaction.mayRaise {
+                        self.checkSettledPlacement(of: target, interaction: interaction)
+                    }
+                } else if !interaction.mayRaise {
+                    self.isSwitchingWindow = false
+                } else if attempt == 1 {
+                    self.placeAndRaise(target, viewport: viewport, interaction: interaction, knownSize: nil, retry: true)
+                } else if attempt + 1 < delays.count &&
+                            (attempt < 3 || placement == nil || placement?.canDisplay(in: desired) == true) {
+                    self.verifyPlacement(of: target, viewport: viewport, interaction: interaction, attempt: attempt + 1)
+                } else {
+                    self.handlePresentationFailure(target)
+                }
+            }
+        }
+    }
+
+    private func finishPresentation(
+        of target: ManagedWindow, viewport: CGRect, actual: CGRect, interaction: WindowInteraction
     ) {
         guard let controller = containerController else { return }
-        let viewportRect = controller.viewportQuartzRect()
-        let isAspectLocked = target.isAspectRatioLocked
-        let desiredHostedRect = isAspectLocked
-            ? ScreenCoordinateConverter.aspectFitRect(in: viewportRect, aspectRatio: target.preferredAspectRatio)
-            : viewportRect
-        let parkingOrigin = ScreenCoordinateConverter.safeParkingOrigin()
-        let cachedSize = forceResize ? nil : lastAppliedSizeByWindow[target.id]
-        let myPID = selfPID
-
-        isSwitchingWindow = true
-        suppressAXObserver(for: 0.60)
-        postSwitchBurialGuardUntil = CFAbsoluteTimeGetCurrent() + 0.75
-
-        // When transitioning into an aspect-locked window, pre-frame the matte strips so parking previousWindow
-        // never exposes desktop wallpaper in the letterbox/pillarbox margins during Z-order settlement.
-        if isAspectLocked {
-            controller.setViewportCutout(quartzRect: desiredHostedRect)
+        isSwitchingWindow = false
+        lastPresentedWindowID = target.id
+        lastAppliedSizeByWindow[target.id] = actual.size
+        lastAppliedOriginByWindow[target.id] = actual.origin
+        suppressAXObserver(for: 0.15)
+        if target.isAspectRatioLocked {
+            let resolved = Self.resolveViewportAroundAspectLockedWindow(
+                desiredViewport: viewport, desiredHosted: target.hostedFrame(in: viewport), actualHosted: actual
+            )
+            controller.wrapContainerAroundViewport(quartzRect: resolved, cutoutQuartzRect: actual)
+        } else {
+            controller.wrapContainerAroundViewport(quartzRect: actual, cutoutQuartzRect: nil)
         }
+        if interaction.mayRaise { controller.keepContainerFrontNonActivating() }
 
-        // Keep WindowGear visible at the front during transition; never jump to target.id's old buried Z-order.
-        controller.keepContainerFrontNonActivating()
-
-        axMutationQueue.async { [weak self] in
-            // 1. Place & size the NEW target window into the viewport FIRST (while previousWindow still covers the hole)
-            //    so the viewport never flashes empty desktop/background, and target never raises at its parked corner first!
-            let actualRect = AccessibilityBridge.setFrame(
-                target.axElement,
-                frame: desiredHostedRect,
-                skipSizeIfMatching: cachedSize,
-                interactive: !unminimizeTarget && cachedSize != nil
-            )
-
-            // 2. Raise & activate target directly over previousWindow at the exact viewport coordinates
-            AccessibilityBridge.raiseAndActivate(
-                window: target.axElement,
-                windowID: target.id,
-                pid: target.pid,
-                unminimizeFirst: unminimizeTarget
-            )
-
-            // 3. Only AFTER target is already covering the viewport, park previousWindow invisibly from underneath
-            if let prev = previousWindow, prev.id != target.id {
-                AccessibilityBridge.parkWindow(prev.axElement, at: parkingOrigin)
-            }
-
-            // 4. Wait up to ~240ms in short steps for WindowServer to confirm exact target.id is above other apps
-            var reachedFront = AccessibilityBridge.isExactWindowAboveOtherApps(
-                windowID: target.id,
-                pid: target.pid,
-                selfPID: myPID
-            )
-            if !reachedFront {
-                let waitSteps: [TimeInterval] = [0.025, 0.040, 0.055, 0.060, 0.060]
-                for (stepIdx, delay) in waitSteps.enumerated() {
-                    Thread.sleep(forTimeInterval: delay)
-                    if stepIdx == 1 {
-                        AccessibilityBridge.raiseAndActivate(
-                            window: target.axElement,
-                            windowID: target.id,
-                            pid: target.pid,
-                            unminimizeFirst: false
-                        )
-                    }
-                    if AccessibilityBridge.isExactWindowAboveOtherApps(
-                        windowID: target.id,
-                        pid: target.pid,
-                        selfPID: myPID
-                    ) {
-                        reachedFront = true
-                        break
-                    }
-                }
-            }
-
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.isSwitchingWindow = false
-                self.lastAppliedSizeByWindow[target.id] = actualRect.size
-                self.lastAppliedOriginByWindow[target.id] = actualRect.origin
-                guard self.activeWindowID == target.id, self.shouldUseTransparentViewportCutout else { return }
-
-                self.suppressAXObserver(for: 0.35)
-                if isAspectLocked {
-                    let currentVP = self.containerController?.viewportQuartzRect() ?? viewportRect
-                    let currentDesiredHosted = ScreenCoordinateConverter.aspectFitRect(
-                        in: currentVP,
-                        aspectRatio: target.preferredAspectRatio
-                    )
-                    let resolvedVP = Self.resolveViewportAroundAspectLockedWindow(
-                        desiredViewport: currentVP,
-                        desiredHosted: currentDesiredHosted,
-                        actualHosted: actualRect
-                    )
-                    self.containerController?.wrapContainerAroundViewport(
-                        quartzRect: resolvedVP,
-                        cutoutQuartzRect: actualRect
-                    )
-                } else {
-                    self.containerController?.wrapContainerAroundViewport(
-                        quartzRect: actualRect,
-                        cutoutQuartzRect: nil
-                    )
-                }
-
-                if reachedFront {
-                    self.containerController?.orderContainerAbove(windowID: target.id)
-                } else {
-                    self.containerController?.keepContainerFrontNonActivating()
-                }
-
-                // Follow-up settle pass in case a heavy app completes its first-resize raise slightly later
-                for settleDelayNs: UInt64 in [140_000_000, 320_000_000] {
-                    Task { @MainActor [weak self] in
-                        try? await Task.sleep(nanoseconds: settleDelayNs)
-                        guard let self,
-                              !self.isSwitchingWindow,
-                              self.activeWindowID == target.id,
-                              self.shouldUseTransparentViewportCutout else {
-                            return
-                        }
-                        if AccessibilityBridge.isExactWindowAboveOtherApps(
-                            windowID: target.id,
-                            pid: target.pid,
-                            selfPID: myPID
-                        ) {
-                            self.containerController?.orderContainerAbove(windowID: target.id)
-                        } else if CFAbsoluteTimeGetCurrent() < self.postSwitchBurialGuardUntil {
-                            self.containerController?.keepContainerFrontNonActivating()
-                        }
+        // Only retire outgoing windows after the replacement is actually visible.
+        // If interrupted, the next successful presentation inherits the outstanding set.
+        pendingParking.formIntersection(managedWindowIDs)
+        pendingParking.remove(target.id)
+        let outgoing = allManagedWindows.filter { pendingParking.contains($0.id) }
+        if !outgoing.isEmpty {
+            let parked = CGRect(origin: ScreenCoordinateConverter.safeParkingOrigin(), size: .zero)
+            for window in outgoing {
+                mutationQueue(for: window.id).async { [weak self, windowDriver] in
+                    guard interaction.isCurrent else { return }
+                    windowDriver.apply(parked, to: window, change: .move)
+                    interaction.onMain { [weak self] in
+                        self?.pendingParking.remove(window.id)
                     }
                 }
             }
         }
     }
 
+    /// A late unminimize or application activation can change the WindowServer
+    /// position or order after a successful read. Allow one repair per interaction.
+    private func checkSettledPlacement(of target: ManagedWindow, interaction: WindowInteraction) {
+        interaction.inspect(after: 0.28) { [weak self, windowDriver] in
+            guard interaction.mayRaise else { return }
+            let placement = windowDriver.placement(of: target)
+            interaction.onMain { [weak self] in
+                guard let self, interaction.mayRaise, self.activeWindowID == target.id,
+                      self.shouldUseTransparentViewportCutout, !self.isSwitchingWindow,
+                      !self.isInteractiveContainerDraggingOrResizing, NSEvent.pressedMouseButtons == 0,
+                      let viewport = self.containerController?.viewportQuartzRect() else { return }
+                if let placement, placement.canDisplay(in: target.hostedFrame(in: viewport)),
+                   windowDriver.isExposed(target, at: placement.frame, ignoring: []) {
+                    // A late host activation can cover the card inside the cutout.
+                    if self.pendingAutoCapturePrompt != nil {
+                        self.containerController?.keepContainerFrontNonActivating()
+                    }
+                    return
+                }
+                self.isSwitchingWindow = true
+                self.placeAndRaise(target, viewport: viewport, interaction: interaction, knownSize: nil, retry: true)
+            }
+        }
+    }
+
+    private func handlePresentationFailure(_ target: ManagedWindow) {
+        isSwitchingWindow = false
+        if let previousID = lastPresentedWindowID, previousID != target.id, findWindow(previousID) != nil {
+            selectWindow(previousID, forceResize: true)
+        } else {
+            // Keep the managed tab and its recovery record available for a retry.
+            overlayTab = .windowPicker
+            isWindowPickerPresented = true
+            containerController?.keepContainerFrontNonActivating()
+        }
+        showStatus("暂时无法显示「\(target.title)」，请重新选择该标签")
+    }
+
     private func setupActiveWindowObserver() {
-        activeWindowObserver = ActiveWindowAXObserver { [weak self] event in
+        activeWindowObserver = ActiveWindowAXObserver(shouldReadFrame: { [weak self] wid in
+            guard let self else { return false }
+            return wid == self.activeWindowID && self.shouldUseTransparentViewportCutout &&
+                !self.isSwitchingWindow && !self.isInteractiveContainerDraggingOrResizing &&
+                CFAbsoluteTimeGetCurrent() > self.suppressAXMoveObserverUntil
+        }) { [weak self] event in
             guard let self else { return }
             switch event {
             case .movedOrResized(let wid, let newQuartzFrame):
-                guard wid == self.activeWindowID,
-                      self.shouldUseTransparentViewportCutout,
-                      !self.isSwitchingWindow,
-                      !self.isInteractiveContainerDraggingOrResizing,
-                      CFAbsoluteTimeGetCurrent() > self.suppressAXMoveObserverUntil else {
-                    return
-                }
                 // Ignore if window was somehow parked
                 guard !ScreenCoordinateConverter.isEffectivelyOffScreen(newQuartzFrame) else { return }
                 if let (gIdx, wIdx) = self.findWindowIndices(wid),
@@ -2048,9 +2173,8 @@ final class WorkspaceStore: ObservableObject {
                             width: currentVP.width,
                             height: currentVP.height
                         )
-                        self.suppressAXObserver(for: 0.15)
+                        self.lastAppliedOriginByWindow[wid] = newQuartzFrame.origin
                         controller.wrapContainerAroundViewport(quartzRect: shiftedVP, cutoutQuartzRect: newQuartzFrame)
-                        controller.orderContainerAbove(windowID: wid)
                     } else if newQuartzFrame.width >= 100 && newQuartzFrame.height >= 100 {
                         // Remote stream window updated its own frame externally (e.g. OpenUU remote host resized):
                         // adopt the new remote stream aspect ratio and re-fit smoothly inside our current viewport.
@@ -2064,14 +2188,13 @@ final class WorkspaceStore: ObservableObject {
                         let now = CFAbsoluteTimeGetCurrent()
                         if now - (self.lastExternalAspectSyncAtByWindow[wid] ?? 0) > 0.8 {
                             self.lastExternalAspectSyncAtByWindow[wid] = now
-                            self.activateAndOrderHostedWindow(activeWin, previousWindow: nil, forceResize: true)
+                            self.activateAndOrderHostedWindow(activeWin, forceResize: true)
                         } else {
                             self.lastAppliedSizeByWindow[wid] = newQuartzFrame.size
                             self.containerController?.wrapContainerAroundViewport(
                                 quartzRect: newQuartzFrame,
                                 cutoutQuartzRect: newQuartzFrame
                             )
-                            self.containerController?.orderContainerAbove(windowID: wid)
                         }
                     }
                     return
@@ -2080,7 +2203,6 @@ final class WorkspaceStore: ObservableObject {
                 self.lastAppliedSizeByWindow[wid] = newQuartzFrame.size
                 self.lastAppliedOriginByWindow[wid] = newQuartzFrame.origin
                 self.containerController?.wrapContainerAroundViewport(quartzRect: newQuartzFrame, cutoutQuartzRect: nil)
-                self.containerController?.orderContainerAbove(windowID: wid)
 
             case .titleChanged(let wid, let newTitle):
                 self.updateWindowTitle(wid, title: newTitle)
@@ -2092,27 +2214,30 @@ final class WorkspaceStore: ObservableObject {
     }
 
     private func setupGlobalMouseMonitor() {
-        // Whenever the user clicks inside the hosted third-party window, macOS raises that window by 1 slot.
-        // Calling order(.above, relativeTo: activeWindowID) keeps our borderless chrome panel at Z(activeWindow) + 1
-        // (still below any child dialogs or other frontmost apps!).
-        globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseUp, .rightMouseUp]) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self,
-                      !self.isSwitchingWindow,
-                      !self.isContainerMinimized,
-                      self.shouldUseTransparentViewportCutout,
-                      let active = self.activeWindow else {
+        let clicks: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .leftMouseUp, .rightMouseUp]
+        globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: clicks) { [weak self] event in
+            MainActor.assumeIsolated {
+                if event.type == .leftMouseDown || event.type == .rightMouseDown {
+                    self?.interaction?.relinquishFocus()
+                    self?.suppressAXMoveObserverUntil = 0
                     return
                 }
-                // During the 0.75s post-switch window, never bury the container if target hasn't finished rising yet
-                if CFAbsoluteTimeGetCurrent() < self.postSwitchBurialGuardUntil &&
-                   !AccessibilityBridge.isExactWindowAboveOtherApps(windowID: active.id, pid: active.pid, selfPID: self.selfPID) {
-                    self.containerController?.keepContainerFrontNonActivating()
-                } else {
-                    self.containerController?.orderContainerAbove(windowID: active.id)
-                }
+                guard let self, !self.isSwitchingWindow, !self.isInteractiveContainerDraggingOrResizing,
+                      self.shouldUseTransparentViewportCutout, let active = self.activeWindow,
+                      self.windowDriver.frontmostPID == active.pid,
+                      let viewport = self.containerController?.viewportQuartzRect(),
+                      ScreenCoordinateConverter.quartzToAppKit(active.hostedFrame(in: viewport)).contains(NSEvent.mouseLocation)
+                else { return }
+                self.orderAboveVisibleHost(active)
             }
         }
+    }
+
+    private func orderAboveVisibleHost(_ window: ManagedWindow) {
+        guard let controller = containerController,
+              windowDriver.isExposed(window, at: window.hostedFrame(in: controller.viewportQuartzRect()), ignoring: [])
+        else { return }
+        controller.orderContainerAbove(windowID: window.id)
     }
 
     private func updateWindowTitle(_ wid: CGWindowID, title: String) {
@@ -2135,7 +2260,7 @@ final class WorkspaceStore: ObservableObject {
         lastAppliedSizeByWindow.removeValue(forKey: wid)
         lastAppliedOriginByWindow.removeValue(forKey: wid)
         lastExternalAspectSyncAtByWindow.removeValue(forKey: wid)
-        RecoveryStore.saveSnapshot(allManagedWindows)
+        saveRecoverySnapshot()
 
         if wasActive {
             if let next = chooseFallbackWindow(afterRemovingFrom: group.id) {
@@ -2297,6 +2422,7 @@ final class WorkspaceStore: ObservableObject {
     }
 
     private func handleProcessTerminated(pid: pid_t) {
+        pendingRecovery.removeAll { $0.pid == pid }
         let affectedIDs = allManagedWindows.filter { $0.pid == pid }.map(\.id)
         guard !affectedIDs.isEmpty else { return }
 
@@ -2314,7 +2440,7 @@ final class WorkspaceStore: ObservableObject {
                 lastGroupID = group.id
             }
         }
-        RecoveryStore.saveSnapshot(allManagedWindows)
+        saveRecoverySnapshot()
 
         if needsReselect {
             if let next = chooseFallbackWindow(afterRemovingFrom: lastGroupID) {
@@ -2329,28 +2455,25 @@ final class WorkspaceStore: ObservableObject {
     }
 
     private func handleExternalApplicationActivated(_ app: NSRunningApplication) {
-        guard !isSwitchingWindow,
-              !isContainerMinimized,
-              !isWindowPickerPresented,
-              app.processIdentifier != selfPID,
-              !appGroups.isEmpty else {
-            return
+        if app.processIdentifier != selfPID, app.processIdentifier != activeWindow?.pid,
+           windowDriver.frontmostPID == app.processIdentifier {
+            interaction?.relinquishFocus()
         }
+        guard !isSwitchingWindow, !isInteractiveContainerDraggingOrResizing,
+              !isContainerMinimized, !isWindowPickerPresented, app.processIdentifier != selfPID,
+              allManagedWindows.contains(where: { $0.pid == app.processIdentifier }) else { return }
 
-        let managedSet = managedWindowIDs
-        let currentActiveID = activeWindowID
-
-        Task.detached(priority: .userInitiated) {
+        let source = interaction
+        Task.detached(priority: .userInitiated) { [weak self] in
             try? await Task.sleep(nanoseconds: 50_000_000)
-            guard let focused = AccessibilityBridge.focusedWindow(of: app),
-                  managedSet.contains(focused.id) else {
-                return
-            }
-
+            guard let focused = AccessibilityBridge.focusedWindow(of: app) else { return }
             await MainActor.run { [weak self] in
-                guard let self, !self.isSwitchingWindow, !self.isWindowPickerPresented else { return }
-                if focused.id == currentActiveID {
-                    self.containerController?.orderContainerAbove(windowID: focused.id)
+                guard let self, self.interaction === source, !self.isSwitchingWindow,
+                      !self.isInteractiveContainerDraggingOrResizing, !self.isWindowPickerPresented,
+                      !self.isContainerMinimized, self.managedWindowIDs.contains(focused.id),
+                      self.windowDriver.frontmostPID == focused.pid else { return }
+                if let active = self.activeWindow, active.id == focused.id {
+                    self.orderAboveVisibleHost(active)
                 } else {
                     self.selectWindow(focused.id)
                 }
@@ -2365,6 +2488,7 @@ final class WorkspaceStore: ObservableObject {
                 let nowTrusted = AccessibilityBridge.isTrusted(prompt: false)
                 if nowTrusted != self.isAccessibilityTrusted {
                     self.isAccessibilityTrusted = nowTrusted
+                    if !nowTrusted { self.cancelWindowInteraction() }
                     self.containerController?.updateViewportPresentation()
                     if nowTrusted {
                         self.performStartupAutoCaptureIfNeeded()
@@ -2376,8 +2500,10 @@ final class WorkspaceStore: ObservableObject {
 
         healthTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.pollManagedWindowsLivenessAndTitles()
-                self?.pollLiveAutoCaptureWindowsIfEnabled()
+                guard let self, self.isAccessibilityTrusted,
+                      !self.isInteractiveContainerDraggingOrResizing, !self.isSwitchingWindow else { return }
+                self.pollManagedWindowsLivenessAndTitles()
+                self.pollLiveAutoCaptureWindowsIfEnabled()
             }
         }
     }
@@ -2385,11 +2511,9 @@ final class WorkspaceStore: ObservableObject {
     private func pollLiveAutoCaptureWindowsIfEnabled() {
         let hasLiveAppRules = autoCaptureStore.alsoAutoCaptureNewWindowsWhileRunning && autoCaptureStore.hasAnyEnabledAutoCaptureRules
         let hasLiveLogicalGroups = logicalGroupStore.hasAnyAutoCaptureGroups
-        guard isAccessibilityTrusted,
-              !isContainerMinimized,
-              (hasLiveAppRules || hasLiveLogicalGroups) else {
-            return
-        }
+        guard !isCheckingLiveCapture, !isContainerMinimized,
+              (hasLiveAppRules || hasLiveLogicalGroups) else { return }
+        isCheckingLiveCapture = true
 
         let excludedPIDs: Set<pid_t> = [selfPID]
         let excludedWIDs = managedWindowIDs.union(manuallyReleasedWindowIDs)
@@ -2399,10 +2523,11 @@ final class WorkspaceStore: ObservableObject {
                 excludingPIDs: excludedPIDs,
                 excludingWindowIDs: excludedWIDs
             )
-            guard !sections.isEmpty else { return }
-
             await MainActor.run { [weak self] in
                 guard let self else { return }
+                self.isCheckingLiveCapture = false
+                guard !sections.isEmpty, !self.isContainerMinimized, !self.isInteractiveContainerDraggingOrResizing,
+                      !self.isSwitchingWindow, self.isAccessibilityTrusted else { return }
                 let liveAppRulesActive = self.autoCaptureStore.alsoAutoCaptureNewWindowsWhileRunning && self.autoCaptureStore.hasAnyEnabledAutoCaptureRules
                 let liveLogicalActive = self.logicalGroupStore.hasAnyAutoCaptureGroups
                 guard liveAppRulesActive || liveLogicalActive else { return }
@@ -2442,38 +2567,24 @@ final class WorkspaceStore: ObservableObject {
 
     private func pollManagedWindowsLivenessAndTitles() {
         let snapshot = allManagedWindows
-        guard !snapshot.isEmpty else { return }
-
-        Task.detached(priority: .utility) {
-            var deadIDs: [CGWindowID] = []
-            var updatedTitles: [CGWindowID: String] = [:]
-
-            for win in snapshot {
-                if !AccessibilityBridge.isWindowAlive(win.axElement, expectedWindowID: win.id) {
-                    deadIDs.append(win.id)
-                    continue
-                }
-                if let liveTitle = AccessibilityBridge.copyString(win.axElement, attribute: kAXTitleAttribute as String)?
-                    .trimmingCharacters(in: .whitespacesAndNewlines),
-                   !liveTitle.isEmpty,
-                   liveTitle != win.title {
-                    updatedTitles[win.id] = liveTitle
-                }
-            }
-
-            guard !deadIDs.isEmpty || !updatedTitles.isEmpty else { return }
-            let deadIDsSnapshot = deadIDs
-            let updatedTitlesSnapshot = updatedTitles
-
+        guard !snapshot.isEmpty, !isCheckingWindows else { return }
+        isCheckingWindows = true
+        Task.detached(priority: .utility) { [weak self] in
+            let results = snapshot.map { ($0, AccessibilityBridge.windowStatus($0)) }
             await MainActor.run { [weak self] in
                 guard let self else { return }
-
-                for (wid, newTitle) in updatedTitlesSnapshot {
-                    self.updateWindowTitle(wid, title: newTitle)
-                }
-
-                for wid in deadIDsSnapshot {
-                    self.handleWindowDestroyed(wid)
+                self.isCheckingWindows = false
+                guard !self.isInteractiveContainerDraggingOrResizing, !self.isSwitchingWindow else { return }
+                for (window, status) in results {
+                    guard let current = self.findWindow(window.id)?.1, current.capturedAt == window.capturedAt else { continue }
+                    switch status {
+                    case .closed:
+                        self.handleWindowDestroyed(window.id)
+                    case .title(let title) where current.title == window.title && title != current.title:
+                        self.updateWindowTitle(window.id, title: title)
+                    default:
+                        break
+                    }
                 }
             }
         }

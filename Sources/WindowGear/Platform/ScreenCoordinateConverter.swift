@@ -104,7 +104,7 @@ enum ScreenCoordinateConverter {
 
     private static let metricsCache = DisplayMetricsCache()
 
-    /// Refreshes cached display frames/visibleFrames once before an interactive drag or resize gesture.
+    /// Explicitly resample display metrics outside the gesture path.
     static func refreshCachedScreens() {
         _ = metricsCache.refresh()
     }
@@ -153,7 +153,7 @@ enum ScreenCoordinateConverter {
 
     /// Returns true only when `quartzRect` is close enough to a display boundary that macOS WindowServer
     /// might clamp `kAXPositionAttribute` (top menu bar, bottom screen edge, or nearly off all screens horizontally).
-    /// Across normal interior & multi-monitor dragging this returns false so per-frame `copyPosition` IPC can be skipped.
+    /// Interior positions need no further adjustment during dragging.
     static func mightHitWindowServerPositionClamp(_ quartzRect: CGRect) -> Bool {
         let visibleScreens = allVisibleScreensInQuartz()
         guard !visibleScreens.isEmpty else { return false }
@@ -179,6 +179,25 @@ enum ScreenCoordinateConverter {
             }
         }
         return true
+    }
+
+    /// The cursor can remain on the sidebar while the entire host moves off the
+    /// right or bottom edge. Keep part of its title bar on the nearest display.
+    static func constrainedHostedOrigin(_ frame: CGRect) -> CGPoint {
+        guard mightHitWindowServerPositionClamp(frame) else { return frame.origin }
+        var best = frame.origin
+        var distance = CGFloat.infinity
+        for screen in allVisibleScreensInQuartz() {
+            let visibleWidth = min(64, frame.width, screen.width)
+            let x = min(screen.maxX - visibleWidth, max(screen.minX + visibleWidth - frame.width, frame.minX))
+            let y = min(screen.maxY - min(48, frame.height), max(screen.minY, frame.minY))
+            let delta = hypot(x - frame.minX, y - frame.minY)
+            if delta < distance {
+                distance = delta
+                best = CGPoint(x: x, y: y)
+            }
+        }
+        return best
     }
 
     /// Pareto-maximal bottom-right corner across all displays (maximizing maxX + maxY).

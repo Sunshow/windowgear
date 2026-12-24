@@ -63,9 +63,18 @@ final class WindowGearAppDelegate: NSObject, NSApplicationDelegate {
         return true
     }
 
-    func applicationWillTerminate(_ notification: Notification) {
-        store?.updateService?.stop()
-        store?.releaseAllWindows(synchronously: true)
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let store else { return .terminateNow }
+        store.updateService?.stop()
+        // Keep the default sudden-termination protection until the windows
+        // are safe. AppKit can then skip closing the key panel synchronously,
+        // which may block for seconds on WindowManagement after a drag.
+        let pending = store.prepareForTermination(onReady: {
+            ProcessInfo.processInfo.enableSuddenTermination()
+        }) {
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return pending ? .terminateLater : .terminateNow
     }
 
     private func setupUpdateMenuBinding() {
@@ -322,7 +331,7 @@ final class WindowGearAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func menuReleaseAll() {
-        store.releaseAllWindows(synchronously: false)
+        store.releaseAllWindows()
     }
 
     @objc private func menuEmergencyRescue() {
@@ -330,7 +339,6 @@ final class WindowGearAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func menuQuit() {
-        store.releaseAllWindows(synchronously: true)
         NSApp.terminate(nil)
     }
 }
