@@ -5,7 +5,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT_DIR"
 
 RAW_ARCH="${1:-}"
-RAW_VERSION="${2:-0.2.3}"
+RAW_VERSION="${2:-0.2.4}"
 ICON_PATH="${3:-Resources/AppIcon.icns}"
 
 _CLI_IDENTITY="${CODESIGN_IDENTITY:-}"

@@ -236,7 +236,7 @@ final class WorkspaceStore: ObservableObject {
 
         let updater = UpdateService(
             dataDirectoryURL: FileManager.default.temporaryDirectory.appendingPathComponent("windowgear-preview"),
-            currentVersion: "0.2.3",
+            currentVersion: "0.2.4",
             userDefaults: tempDefaults,
             initialDelay: 0,
             periodicInterval: 0,
