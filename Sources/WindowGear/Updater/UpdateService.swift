@@ -166,9 +166,9 @@ final class UpdateService: ObservableObject {
             self.apiURL = ReleaseClient.defaultGitHubLatestAPIURL
         }
 
-        let bundleVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.2.1"
+        let bundleVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.2.2"
         let normalizedCurrent = Semver.normalizeVersion(currentVersion ?? bundleVersion)
-        self.currentVersion = normalizedCurrent.isEmpty ? "0.2.1" : normalizedCurrent
+        self.currentVersion = normalizedCurrent.isEmpty ? "0.2.2" : normalizedCurrent
         self.targetArch = targetArch
         self.session = session
 
@@ -250,7 +250,7 @@ final class UpdateService: ObservableObject {
 
         let task = Task<UpdateStatus, Never> { @MainActor [weak self] in
             guard let self else {
-                return UpdateStatus(state: .idle, currentVersion: "0.2.1")
+                return UpdateStatus(state: .idle, currentVersion: "0.2.2")
             }
             defer {
                 self.activeCheckTask = nil

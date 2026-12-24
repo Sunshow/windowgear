@@ -1,5 +1,5 @@
 APP_NAME := WindowGear
-VERSION ?= 0.2.1
+VERSION ?= 0.2.2
 CLEAN_VERSION := $(patsubst v%,%,$(VERSION))
 HOST_ARCH := $(shell uname -m)
 APP_BUNDLE := build/$(APP_NAME).app
