@@ -507,6 +507,86 @@ final class WindowGearTests: XCTestCase {
         XCTAssertTrue(store.effectiveIsDark)
         XCTAssertEqual(store.theme, .dark)
     }
+
+    // MARK: - Native Drag, Zero-Bitmap Chrome & Position Clamp Optimization Tests
+
+    func testWindowServerPositionClampBoundaryHeuristic() {
+        ScreenCoordinateConverter.refreshCachedScreens()
+        let visibleScreens = ScreenCoordinateConverter.allVisibleScreensInQuartz()
+        guard let primaryVisible = visibleScreens.first else {
+            XCTFail("Expected at least one visible screen snapshot")
+            return
+        }
+
+        // Normal interior window comfortably inside visible display -> false (skips redundant copyPosition AX IPC)
+        let interiorRect = CGRect(
+            x: primaryVisible.minX + 120,
+            y: primaryVisible.minY + 90,
+            width: min(900, primaryVisible.width - 160),
+            height: min(620, primaryVisible.height - 140)
+        )
+        XCTAssertFalse(ScreenCoordinateConverter.mightHitWindowServerPositionClamp(interiorRect))
+
+        // Pushed above top menu bar -> true (triggers clamp verification)
+        let aboveMenuBarRect = CGRect(
+            x: primaryVisible.minX + 120,
+            y: primaryVisible.minY - 12,
+            width: 800,
+            height: 600
+        )
+        XCTAssertTrue(ScreenCoordinateConverter.mightHitWindowServerPositionClamp(aboveMenuBarRect))
+
+        // Pushed way off all displays -> true
+        let farOffscreenRect = CGRect(x: -50_000, y: 50_000, width: 900, height: 600)
+        XCTAssertTrue(ScreenCoordinateConverter.mightHitWindowServerPositionClamp(farOffscreenRect))
+    }
+
+    @MainActor
+    func testContainerWindowControllerFastOriginMoveAndDeduplication() {
+        let store = WorkspaceStore(
+            previewAppGroups: [],
+            previewDiscoveredSections: [],
+            previewLogicalGroups: [],
+            previewAutoCaptureRules: [],
+            selectedAppGroupID: nil,
+            activeWindowID: nil,
+            isWindowPickerPresented: true,
+            overlayTab: .windowPicker
+        )
+        let controller = ContainerWindowController(store: store)
+        guard let panel = controller.window else {
+            XCTFail("Expected ContainerNSPanel instance")
+            return
+        }
+
+        // Must allow explicit `NSWindow.performDrag(with:)` while blocking accidental background drag
+        XCTAssertTrue(panel.isMovable)
+        XCTAssertFalse(panel.isMovableByWindowBackground)
+        XCTAssertEqual(panel.contentView?.mouseDownCanMoveWindow, false)
+
+        let initialSize = panel.frame.size
+        let targetOrigin = CGPoint(x: panel.frame.origin.x + 48, y: panel.frame.origin.y - 24)
+        let movedFrame = CGRect(origin: targetOrigin, size: initialSize)
+
+        store.beginInteractiveContainerTransform()
+        store.updateInteractiveContainerMove(proposedContainerAppKitFrame: movedFrame)
+        XCTAssertEqual(panel.frame.origin.x, targetOrigin.x, accuracy: 0.5)
+        XCTAssertEqual(panel.frame.origin.y, targetOrigin.y, accuracy: 0.5)
+        XCTAssertEqual(panel.frame.size.width, initialSize.width, accuracy: 0.5)
+        XCTAssertEqual(panel.frame.size.height, initialSize.height, accuracy: 0.5)
+
+        // Duplicate sub-pixel move is deduplicated cleanly
+        let subPixelDuplicate = CGRect(
+            x: targetOrigin.x + 0.1,
+            y: targetOrigin.y - 0.1,
+            width: initialSize.width,
+            height: initialSize.height
+        )
+        store.updateInteractiveContainerMove(proposedContainerAppKitFrame: subPixelDuplicate)
+        XCTAssertEqual(panel.frame.origin.x, targetOrigin.x, accuracy: 0.5)
+        XCTAssertEqual(panel.frame.origin.y, targetOrigin.y, accuracy: 0.5)
+        store.endInteractiveContainerTransform()
+    }
 }
 
 private final class MockUpdateInstaller: UpdateInstalling, @unchecked Sendable {

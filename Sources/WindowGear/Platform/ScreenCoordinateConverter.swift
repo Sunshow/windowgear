@@ -1,9 +1,122 @@
 import AppKit
 
 enum ScreenCoordinateConverter {
+    struct ScreenPair: Sendable {
+        let frame: CGRect
+        let visibleFrame: CGRect
+    }
+
+    private struct DisplayMetricsSnapshot: Sendable {
+        let primaryHeight: CGFloat
+        let appKitScreens: [ScreenPair]
+        let quartzFrames: [CGRect]
+        let quartzVisibleFrames: [CGRect]
+    }
+
+    private final class DisplayMetricsCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cached: DisplayMetricsSnapshot?
+        private var didInstallObserver = false
+
+        func snapshot() -> DisplayMetricsSnapshot {
+            lock.lock()
+            if let existing = cached {
+                lock.unlock()
+                return existing
+            }
+            let needsObserver = !didInstallObserver
+            didInstallObserver = true
+            lock.unlock()
+
+            if needsObserver {
+                NotificationCenter.default.addObserver(
+                    forName: NSApplication.didChangeScreenParametersNotification,
+                    object: nil,
+                    queue: nil
+                ) { [weak self] _ in
+                    self?.invalidate()
+                }
+            }
+
+            return refresh()
+        }
+
+        func invalidate() {
+            lock.lock()
+            cached = nil
+            lock.unlock()
+        }
+
+        @discardableResult
+        func refresh() -> DisplayMetricsSnapshot {
+            let built: DisplayMetricsSnapshot
+            if Thread.isMainThread {
+                built = Self.captureFromNSScreen()
+            } else {
+                built = DispatchQueue.main.sync {
+                    Self.captureFromNSScreen()
+                }
+            }
+            lock.lock()
+            cached = built
+            lock.unlock()
+            return built
+        }
+
+        private static func captureFromNSScreen() -> DisplayMetricsSnapshot {
+            let screens = NSScreen.screens
+            let primaryH = screens.first?.frame.height ?? 900
+            guard !screens.isEmpty else {
+                let fallbackFrame = CGRect(x: 0, y: 0, width: 1440, height: 900)
+                let fallbackVisibleAppKit = CGRect(x: 0, y: 0, width: 1440, height: 875)
+                let fallbackVisibleQuartz = CGRect(x: 0, y: 25, width: 1440, height: 875)
+                return DisplayMetricsSnapshot(
+                    primaryHeight: primaryH,
+                    appKitScreens: [ScreenPair(frame: fallbackFrame, visibleFrame: fallbackVisibleAppKit)],
+                    quartzFrames: [fallbackFrame],
+                    quartzVisibleFrames: [fallbackVisibleQuartz]
+                )
+            }
+
+            var pairs: [ScreenPair] = []
+            var qFrames: [CGRect] = []
+            var qVisibles: [CGRect] = []
+            pairs.reserveCapacity(screens.count)
+            qFrames.reserveCapacity(screens.count)
+            qVisibles.reserveCapacity(screens.count)
+
+            for screen in screens {
+                let f = screen.frame
+                let vf = screen.visibleFrame
+                pairs.append(ScreenPair(frame: f, visibleFrame: vf))
+                qFrames.append(CGRect(x: f.origin.x, y: primaryH - f.maxY, width: f.width, height: f.height))
+                qVisibles.append(CGRect(x: vf.origin.x, y: primaryH - vf.maxY, width: vf.width, height: vf.height))
+            }
+
+            return DisplayMetricsSnapshot(
+                primaryHeight: primaryH,
+                appKitScreens: pairs,
+                quartzFrames: qFrames,
+                quartzVisibleFrames: qVisibles
+            )
+        }
+    }
+
+    private static let metricsCache = DisplayMetricsCache()
+
+    /// Refreshes cached display frames/visibleFrames once before an interactive drag or resize gesture.
+    static func refreshCachedScreens() {
+        _ = metricsCache.refresh()
+    }
+
+    /// Cached AppKit display frame + visibleFrame pairs (avoids SkyLight IPC on every mouse-dragged tick).
+    static func appKitScreenFramesAndVisibleFrames() -> [ScreenPair] {
+        metricsCache.snapshot().appKitScreens
+    }
+
     /// Height of the primary zero-origin screen (NSScreen.screens[0]), which anchors Quartz <-> AppKit Y-flip.
     static var primaryScreenHeight: CGFloat {
-        NSScreen.screens.first?.frame.height ?? 900
+        metricsCache.snapshot().primaryHeight
     }
 
     /// Converts an AppKit screen rect (bottom-left origin) into Quartz / Accessibility coordinates (top-left origin).
@@ -30,20 +143,42 @@ enum ScreenCoordinateConverter {
 
     /// Returns all active display bounds in Quartz coordinates.
     static func allScreensInQuartz() -> [CGRect] {
-        let screens = NSScreen.screens
-        guard !screens.isEmpty else {
-            return [CGRect(x: 0, y: 0, width: 1440, height: 900)]
-        }
-        return screens.map { appKitToQuartz($0.frame) }
+        metricsCache.snapshot().quartzFrames
     }
 
     /// Returns visible (Dock & Menu Bar excluded) display bounds in Quartz coordinates.
     static func allVisibleScreensInQuartz() -> [CGRect] {
-        let screens = NSScreen.screens
-        guard !screens.isEmpty else {
-            return [CGRect(x: 0, y: 25, width: 1440, height: 875)]
+        metricsCache.snapshot().quartzVisibleFrames
+    }
+
+    /// Returns true only when `quartzRect` is close enough to a display boundary that macOS WindowServer
+    /// might clamp `kAXPositionAttribute` (top menu bar, bottom screen edge, or nearly off all screens horizontally).
+    /// Across normal interior & multi-monitor dragging this returns false so per-frame `copyPosition` IPC can be skipped.
+    static func mightHitWindowServerPositionClamp(_ quartzRect: CGRect) -> Bool {
+        let visibleScreens = allVisibleScreensInQuartz()
+        guard !visibleScreens.isEmpty else { return false }
+
+        let topStrip = CGRect(
+            x: quartzRect.origin.x,
+            y: quartzRect.origin.y,
+            width: max(1, quartzRect.width),
+            height: 28
+        )
+        let requiredHorizontalOverlap = min(120, max(48, quartzRect.width * 0.35))
+
+        for visible in visibleScreens {
+            let safeZone = CGRect(
+                x: visible.origin.x,
+                y: visible.origin.y + 2,
+                width: visible.width,
+                height: max(1, visible.height - 30)
+            )
+            let inter = topStrip.intersection(safeZone)
+            if !inter.isNull && inter.width >= requiredHorizontalOverlap && inter.height >= 24 {
+                return false
+            }
         }
-        return screens.map { appKitToQuartz($0.visibleFrame) }
+        return true
     }
 
     /// Pareto-maximal bottom-right corner across all displays (maximizing maxX + maxY).

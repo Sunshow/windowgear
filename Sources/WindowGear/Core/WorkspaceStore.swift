@@ -103,6 +103,10 @@ final class WorkspaceStore: ObservableObject {
     private var manualWindowGroupOverrides: [CGWindowID: String] = [:]
     /// Remembers last applied Quartz size per window ID so tab switching skips redundant 3-step resizing when size already matches.
     private var lastAppliedSizeByWindow: [CGWindowID: CGSize] = [:]
+    /// Remembers last applied Quartz origin per window ID so interactive right/bottom resizing skips redundant position AX IPCs.
+    private var lastAppliedOriginByWindow: [CGWindowID: CGPoint] = [:]
+    /// Last container frame applied during an interactive drag/resize gesture to deduplicate sub-pixel mouse events.
+    private var lastInteractiveContainerFrame: CGRect?
     /// Cooldown timestamp preventing resize ping-pong when a remote stream window updates its own resolution externally.
     private var lastExternalAspectSyncAtByWindow: [CGWindowID: CFAbsoluteTime] = [:]
     /// Windows explicitly released by the user in this session (won't be re-sucked by live auto-capture).
@@ -809,6 +813,7 @@ final class WorkspaceStore: ObservableObject {
         manuallyReleasedWindowIDs.insert(windowID)
         manualWindowGroupOverrides.removeValue(forKey: windowID)
         lastAppliedSizeByWindow.removeValue(forKey: windowID)
+        lastAppliedOriginByWindow.removeValue(forKey: windowID)
         lastExternalAspectSyncAtByWindow.removeValue(forKey: windowID)
         RecoveryStore.saveSnapshot(allManagedWindows)
 
@@ -857,6 +862,7 @@ final class WorkspaceStore: ObservableObject {
             manuallyReleasedWindowIDs.insert(win.id)
             manualWindowGroupOverrides.removeValue(forKey: win.id)
             lastAppliedSizeByWindow.removeValue(forKey: win.id)
+            lastAppliedOriginByWindow.removeValue(forKey: win.id)
             lastExternalAspectSyncAtByWindow.removeValue(forKey: win.id)
         }
         lastSelectedWindowByGroup.removeValue(forKey: groupID)
@@ -895,6 +901,7 @@ final class WorkspaceStore: ObservableObject {
         appGroups.removeAll()
         lastSelectedWindowByGroup.removeAll()
         lastAppliedSizeByWindow.removeAll()
+        lastAppliedOriginByWindow.removeAll()
         lastExternalAspectSyncAtByWindow.removeAll()
         selectedAppGroupID = nil
         activeWindowID = nil
@@ -927,6 +934,7 @@ final class WorkspaceStore: ObservableObject {
         guard let (group, target) = removeManagedWindow(windowID) else { return }
         manualWindowGroupOverrides.removeValue(forKey: windowID)
         lastAppliedSizeByWindow.removeValue(forKey: windowID)
+        lastAppliedOriginByWindow.removeValue(forKey: windowID)
         lastExternalAspectSyncAtByWindow.removeValue(forKey: windowID)
         RecoveryStore.saveSnapshot(allManagedWindows)
 
@@ -966,16 +974,31 @@ final class WorkspaceStore: ObservableObject {
 
     func beginInteractiveContainerTransform() {
         isInteractiveContainerDraggingOrResizing = true
+        lastInteractiveContainerFrame = nil
         suppressAXObserver(for: 0.5)
+        ScreenCoordinateConverter.refreshCachedScreens()
+        if let active = activeWindow, shouldUseTransparentViewportCutout {
+            containerController?.orderContainerAbove(windowID: active.id)
+        }
     }
 
     func updateInteractiveContainerMove(proposedContainerAppKitFrame: CGRect) {
         guard let controller = containerController else { return }
         let clampedContainerFrame = controller.clampContainerAppKitFrameToScreenTop(proposedContainerAppKitFrame)
 
-        // If no hosted window is currently displayed in cutout, move the panel directly at 120Hz.
+        if let prev = lastInteractiveContainerFrame,
+           abs(prev.origin.x - clampedContainerFrame.origin.x) <= 0.25,
+           abs(prev.origin.y - clampedContainerFrame.origin.y) <= 0.25,
+           abs(prev.width - clampedContainerFrame.width) <= 0.5,
+           abs(prev.height - clampedContainerFrame.height) <= 0.5 {
+            return
+        }
+        lastInteractiveContainerFrame = clampedContainerFrame
+
+        // Move our own container panel immediately on the main thread via `setFrameOrigin` (0ms cursor latency, zero layout/redraw).
+        controller.setDirectContainerFrame(clampedContainerFrame)
+
         guard shouldUseTransparentViewportCutout, let active = activeWindow else {
-            controller.setDirectContainerFrame(clampedContainerFrame)
             return
         }
 
@@ -988,6 +1011,44 @@ final class WorkspaceStore: ObservableObject {
         let offsetX = desiredHostedQuartz.origin.x - desiredViewportQuartz.origin.x
         let offsetY = desiredHostedQuartz.origin.y - desiredViewportQuartz.origin.y
         let cachedSize = lastAppliedSizeByWindow[active.id] ?? desiredHostedQuartz.size
+        lastAppliedOriginByWindow[active.id] = desiredHostedQuartz.origin
+
+        // Only pay for a second `copyPosition` IPC readback when dragging near screen edges where macOS might clamp the window.
+        let needsBoundaryClampReadback = ScreenCoordinateConverter.mightHitWindowServerPositionClamp(desiredHostedQuartz)
+        let clampCallback: (@MainActor @Sendable (CGWindowID, CGRect) -> Void)?
+        if needsBoundaryClampReadback {
+            clampCallback = { [weak self] wid, actualHostedQuartz in
+                guard let self, self.activeWindowID == wid, self.shouldUseTransparentViewportCutout else { return }
+                let clampedX = abs(actualHostedQuartz.origin.x - desiredHostedQuartz.origin.x) > 1.0
+                let clampedY = abs(actualHostedQuartz.origin.y - desiredHostedQuartz.origin.y) > 1.0
+                guard clampedX || clampedY else { return }
+
+                self.lastAppliedOriginByWindow[wid] = actualHostedQuartz.origin
+                self.suppressAXObserver(for: 0.25)
+                let liveVP = self.containerController?.viewportQuartzRect() ?? desiredViewportQuartz
+                var correctedVP = liveVP
+                if clampedX {
+                    correctedVP.origin.x = actualHostedQuartz.origin.x - offsetX
+                }
+                if clampedY {
+                    correctedVP.origin.y = actualHostedQuartz.origin.y - offsetY
+                }
+                let correctedCutout: CGRect? = isAspectLocked
+                    ? CGRect(
+                        x: correctedVP.origin.x + offsetX,
+                        y: correctedVP.origin.y + offsetY,
+                        width: actualHostedQuartz.width,
+                        height: actualHostedQuartz.height
+                    )
+                    : nil
+                self.containerController?.wrapContainerAroundViewport(
+                    quartzRect: correctedVP,
+                    cutoutQuartzRect: correctedCutout
+                )
+            }
+        } else {
+            clampCallback = nil
+        }
 
         frameSyncCoalescer.schedule(
             WindowFrameSyncCoalescer.SyncJob(
@@ -996,34 +1057,23 @@ final class WorkspaceStore: ObservableObject {
                 targetRect: desiredHostedQuartz,
                 cachedSize: cachedSize,
                 positionOnly: true,
-                onAppliedActualFrame: { [weak self] wid, actualHostedQuartz in
-                    guard let self, self.activeWindowID == wid, self.shouldUseTransparentViewportCutout else { return }
-                    self.suppressAXObserver(for: 0.25)
-                    if isAspectLocked {
-                        let actualFullViewport = CGRect(
-                            x: actualHostedQuartz.origin.x - offsetX,
-                            y: actualHostedQuartz.origin.y - offsetY,
-                            width: desiredViewportQuartz.width,
-                            height: desiredViewportQuartz.height
-                        )
-                        self.containerController?.wrapContainerAroundViewport(
-                            quartzRect: actualFullViewport,
-                            cutoutQuartzRect: actualHostedQuartz
-                        )
-                    } else {
-                        self.containerController?.wrapContainerAroundViewport(
-                            quartzRect: actualHostedQuartz,
-                            cutoutQuartzRect: nil
-                        )
-                    }
-                    self.containerController?.orderContainerAbove(windowID: wid)
-                }
+                verifyActualPosition: needsBoundaryClampReadback,
+                onAppliedActualFrame: clampCallback
             )
         )
     }
 
     func updateInteractiveContainerResize(proposedContainerAppKitFrame: CGRect) {
         guard let controller = containerController else { return }
+
+        if let prev = lastInteractiveContainerFrame,
+           abs(prev.origin.x - proposedContainerAppKitFrame.origin.x) <= 0.25,
+           abs(prev.origin.y - proposedContainerAppKitFrame.origin.y) <= 0.25,
+           abs(prev.width - proposedContainerAppKitFrame.width) <= 0.5,
+           abs(prev.height - proposedContainerAppKitFrame.height) <= 0.5 {
+            return
+        }
+        lastInteractiveContainerFrame = proposedContainerAppKitFrame
 
         guard shouldUseTransparentViewportCutout, let active = activeWindow else {
             controller.setDirectContainerFrame(proposedContainerAppKitFrame)
@@ -1036,6 +1086,7 @@ final class WorkspaceStore: ObservableObject {
         let desiredHostedQuartz = isAspectLocked
             ? ScreenCoordinateConverter.aspectFitRect(in: desiredViewportQuartz, aspectRatio: active.preferredAspectRatio)
             : desiredViewportQuartz
+        let knownOrigin = lastAppliedOriginByWindow[active.id]
 
         frameSyncCoalescer.schedule(
             WindowFrameSyncCoalescer.SyncJob(
@@ -1043,10 +1094,12 @@ final class WorkspaceStore: ObservableObject {
                 windowID: active.id,
                 targetRect: desiredHostedQuartz,
                 cachedSize: nil,
+                cachedOrigin: knownOrigin,
                 positionOnly: false,
                 onAppliedActualFrame: { [weak self] wid, actualHostedQuartz in
                     guard let self, self.activeWindowID == wid, self.shouldUseTransparentViewportCutout else { return }
                     self.lastAppliedSizeByWindow[wid] = actualHostedQuartz.size
+                    self.lastAppliedOriginByWindow[wid] = actualHostedQuartz.origin
                     self.suppressAXObserver(for: 0.25)
                     if isAspectLocked {
                         let resolvedViewport = Self.resolveViewportAroundAspectLockedWindow(
@@ -1064,7 +1117,6 @@ final class WorkspaceStore: ObservableObject {
                             cutoutQuartzRect: nil
                         )
                     }
-                    self.containerController?.orderContainerAbove(windowID: wid)
                 }
             )
         )
@@ -1072,10 +1124,66 @@ final class WorkspaceStore: ObservableObject {
 
     func endInteractiveContainerTransform() {
         isInteractiveContainerDraggingOrResizing = false
-        suppressAXObserver(for: 0.3)
-        if let active = activeWindow, shouldUseTransparentViewportCutout {
-            containerController?.orderContainerAbove(windowID: active.id)
+        lastInteractiveContainerFrame = nil
+        suppressAXObserver(for: 0.35)
+        guard let active = activeWindow,
+              shouldUseTransparentViewportCutout,
+              let controller = containerController else {
+            return
         }
+
+        controller.orderContainerAbove(windowID: active.id)
+
+        let expectedViewport = controller.viewportQuartzRect()
+        let isAspectLocked = active.isAspectRatioLocked
+        let expectedHosted = isAspectLocked
+            ? ScreenCoordinateConverter.aspectFitRect(in: expectedViewport, aspectRatio: active.preferredAspectRatio)
+            : expectedViewport
+        let offsetX = expectedHosted.origin.x - expectedViewport.origin.x
+        let offsetY = expectedHosted.origin.y - expectedViewport.origin.y
+        let fallbackSize = lastAppliedSizeByWindow[active.id] ?? expectedHosted.size
+
+        // One final serialized post-drag position check ensures 100% flush alignment even if the target app clamped or lagged.
+        frameSyncCoalescer.scheduleReconcile(
+            WindowFrameSyncCoalescer.ReconcileJob(
+                element: active.axElement,
+                windowID: active.id,
+                fallbackSize: fallbackSize,
+                onActualFrame: { [weak self] wid, actualHostedQuartz in
+                    guard let self,
+                          !self.isInteractiveContainerDraggingOrResizing,
+                          !self.isSwitchingWindow,
+                          self.activeWindowID == wid,
+                          self.shouldUseTransparentViewportCutout else {
+                        return
+                    }
+                    self.lastAppliedOriginByWindow[wid] = actualHostedQuartz.origin
+                    let dx = abs(actualHostedQuartz.origin.x - expectedHosted.origin.x)
+                    let dy = abs(actualHostedQuartz.origin.y - expectedHosted.origin.y)
+                    if dx > 1.0 || dy > 1.0 {
+                        self.suppressAXObserver(for: 0.25)
+                        if isAspectLocked {
+                            let reconciledVP = CGRect(
+                                x: actualHostedQuartz.origin.x - offsetX,
+                                y: actualHostedQuartz.origin.y - offsetY,
+                                width: expectedViewport.width,
+                                height: expectedViewport.height
+                            )
+                            self.containerController?.wrapContainerAroundViewport(
+                                quartzRect: reconciledVP,
+                                cutoutQuartzRect: actualHostedQuartz
+                            )
+                        } else {
+                            self.containerController?.wrapContainerAroundViewport(
+                                quartzRect: actualHostedQuartz,
+                                cutoutQuartzRect: nil
+                            )
+                        }
+                    }
+                    self.containerController?.orderContainerAbove(windowID: wid)
+                }
+            )
+        )
     }
 
     func applyProgrammaticContainerFrame(_ targetContainerAppKitFrame: CGRect) {
@@ -1847,6 +1955,7 @@ final class WorkspaceStore: ObservableObject {
                 guard let self else { return }
                 self.isSwitchingWindow = false
                 self.lastAppliedSizeByWindow[target.id] = actualRect.size
+                self.lastAppliedOriginByWindow[target.id] = actualRect.origin
                 guard self.activeWindowID == target.id, self.shouldUseTransparentViewportCutout else { return }
 
                 self.suppressAXObserver(for: 0.35)
@@ -1969,6 +2078,7 @@ final class WorkspaceStore: ObservableObject {
                 }
 
                 self.lastAppliedSizeByWindow[wid] = newQuartzFrame.size
+                self.lastAppliedOriginByWindow[wid] = newQuartzFrame.origin
                 self.containerController?.wrapContainerAroundViewport(quartzRect: newQuartzFrame, cutoutQuartzRect: nil)
                 self.containerController?.orderContainerAbove(windowID: wid)
 
@@ -2023,6 +2133,7 @@ final class WorkspaceStore: ObservableObject {
         manualWindowGroupOverrides.removeValue(forKey: wid)
         guard let (group, _) = removeManagedWindow(wid) else { return }
         lastAppliedSizeByWindow.removeValue(forKey: wid)
+        lastAppliedOriginByWindow.removeValue(forKey: wid)
         lastExternalAspectSyncAtByWindow.removeValue(forKey: wid)
         RecoveryStore.saveSnapshot(allManagedWindows)
 
@@ -2197,6 +2308,7 @@ final class WorkspaceStore: ObservableObject {
             }
             manualWindowGroupOverrides.removeValue(forKey: wid)
             lastAppliedSizeByWindow.removeValue(forKey: wid)
+            lastAppliedOriginByWindow.removeValue(forKey: wid)
             lastExternalAspectSyncAtByWindow.removeValue(forKey: wid)
             if let (group, _) = removeManagedWindow(wid) {
                 lastGroupID = group.id

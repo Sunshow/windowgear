@@ -1,4 +1,5 @@
 import AppKit
+import QuartzCore
 import SwiftUI
 
 private final class FirstMouseHostingView<Content: View>: NSHostingView<Content> {
@@ -11,68 +12,27 @@ private final class FirstMouseHostingView<Content: View>: NSHostingView<Content>
     }
 }
 
+/// Pure GPU `CALayer`-backed rail view (`0` bytes of CPU `CABackingStore` bitmap).
 private final class FrameRailView: NSView {
     weak var store: WorkspaceStore?
     var isBottomRail: Bool = false
 
+    private let innerSeamLayer = CALayer()
+    private let outerSeamLayer = CALayer()
+
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
+        layer?.addSublayer(innerSeamLayer)
+        layer?.addSublayer(outerSeamLayer)
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
 
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+    override var wantsUpdateLayer: Bool {
         true
-    }
-
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        needsDisplay = true
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        let palette = store?.theme ?? ThemePalette.forAppearance(effectiveAppearance)
-        palette.nsSidebarAndRailBackground.setFill()
-        bounds.fill()
-
-        palette.nsRailSeam.setFill()
-        if isBottomRail {
-            // Top 1px inner viewport seam & bottom 1px visible outer edge
-            CGRect(x: 0, y: bounds.height - 1, width: bounds.width, height: 1).fill()
-            CGRect(x: 0, y: 0, width: bounds.width, height: 1).fill()
-        } else {
-            // Left 1px inner viewport seam & right 1px visible outer edge
-            CGRect(x: 0, y: 0, width: 1, height: bounds.height).fill()
-            CGRect(x: bounds.width - 1, y: 0, width: 1, height: bounds.height).fill()
-        }
-    }
-}
-
-/// Opaque theme-aware letterbox/pillarbox framing strip around an aspect-ratio-locked hosted window (such as OpenUU remote streaming).
-/// Blocks desktop/background window bleed-through, intercepts stray clicks, supports 1:1 lockstep dragging,
-/// double-click to snap container to aspect ratio, and right-click quick actions.
-private final class ViewportMatteView: NSView {
-    enum InnerEdge {
-        case top
-        case bottom
-        case left
-        case right
-    }
-
-    weak var store: WorkspaceStore?
-    let innerEdge: InnerEdge
-
-    init(innerEdge: InnerEdge) {
-        self.innerEdge = innerEdge
-        super.init(frame: .zero)
-        wantsLayer = true
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
     }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
@@ -85,26 +45,119 @@ private final class ViewportMatteView: NSView {
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
-        needsDisplay = true
+        refreshLayerColors()
     }
 
-    override func draw(_ dirtyRect: NSRect) {
-        let palette = store?.theme ?? ThemePalette.forAppearance(effectiveAppearance)
-        palette.nsMatteBackground.setFill()
-        bounds.fill()
+    override func updateLayer() {
+        refreshLayerColors()
+    }
 
-        guard bounds.width >= 1, bounds.height >= 1 else { return }
-        palette.nsMatteSeam.setFill()
-        switch innerEdge {
-        case .bottom:
-            CGRect(x: 0, y: 0, width: bounds.width, height: 1).fill()
-        case .top:
-            CGRect(x: 0, y: bounds.height - 1, width: bounds.width, height: 1).fill()
-        case .right:
-            CGRect(x: bounds.width - 1, y: 0, width: 1, height: bounds.height).fill()
-        case .left:
-            CGRect(x: 0, y: 0, width: 1, height: bounds.height).fill()
+    func refreshLayerColors() {
+        let palette = store?.theme ?? ThemePalette.forAppearance(effectiveAppearance)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer?.backgroundColor = palette.nsSidebarAndRailBackground.cgColor
+        let seamCG = palette.nsRailSeam.cgColor
+        innerSeamLayer.backgroundColor = seamCG
+        outerSeamLayer.backgroundColor = seamCG
+        CATransaction.commit()
+    }
+
+    override func layout() {
+        super.layout()
+        let b = bounds
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if isBottomRail {
+            // Top 1px inner viewport seam & bottom 1px visible outer edge
+            innerSeamLayer.frame = CGRect(x: 0, y: max(0, b.height - 1), width: b.width, height: 1)
+            outerSeamLayer.frame = CGRect(x: 0, y: 0, width: b.width, height: 1)
+        } else {
+            // Left 1px inner viewport seam & right 1px visible outer edge
+            innerSeamLayer.frame = CGRect(x: 0, y: 0, width: 1, height: b.height)
+            outerSeamLayer.frame = CGRect(x: max(0, b.width - 1), y: 0, width: 1, height: b.height)
         }
+        CATransaction.commit()
+    }
+}
+
+/// Opaque theme-aware letterbox/pillarbox framing strip around an aspect-ratio-locked hosted window (such as OpenUU remote streaming).
+/// Pure GPU `CALayer`-backed (`0` bytes of `CABackingStore`). Blocks desktop/background window bleed-through, intercepts stray clicks,
+/// supports 1:1 lockstep dragging, double-click to snap container to aspect ratio, and right-click quick actions.
+private final class ViewportMatteView: NSView {
+    enum InnerEdge {
+        case top
+        case bottom
+        case left
+        case right
+    }
+
+    weak var store: WorkspaceStore?
+    let innerEdge: InnerEdge
+    private let seamLayer = CALayer()
+
+    init(innerEdge: InnerEdge) {
+        self.innerEdge = innerEdge
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.addSublayer(seamLayer)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override var wantsUpdateLayer: Bool {
+        true
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
+    }
+
+    override var mouseDownCanMoveWindow: Bool {
+        false
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        refreshLayerColors()
+    }
+
+    override func updateLayer() {
+        refreshLayerColors()
+    }
+
+    func refreshLayerColors() {
+        let palette = store?.theme ?? ThemePalette.forAppearance(effectiveAppearance)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer?.backgroundColor = palette.nsMatteBackground.cgColor
+        seamLayer.backgroundColor = palette.nsMatteSeam.cgColor
+        CATransaction.commit()
+    }
+
+    override func layout() {
+        super.layout()
+        let b = bounds
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if b.width < 1 || b.height < 1 {
+            seamLayer.isHidden = true
+        } else {
+            seamLayer.isHidden = false
+            switch innerEdge {
+            case .bottom:
+                seamLayer.frame = CGRect(x: 0, y: 0, width: b.width, height: 1)
+            case .top:
+                seamLayer.frame = CGRect(x: 0, y: b.height - 1, width: b.width, height: 1)
+            case .right:
+                seamLayer.frame = CGRect(x: b.width - 1, y: 0, width: 1, height: b.height)
+            case .left:
+                seamLayer.frame = CGRect(x: 0, y: 0, width: 1, height: b.height)
+            }
+        }
+        CATransaction.commit()
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -114,7 +167,7 @@ private final class ViewportMatteView: NSView {
         }
         guard let win = window, let store else { return }
 
-        if event.clickCount == 2 {
+        if event.clickCount >= 2 {
             store.snapContainerToActiveWindowAspectRatio()
             return
         }
@@ -122,6 +175,7 @@ private final class ViewportMatteView: NSView {
         let startMouse = NSEvent.mouseLocation
         let startFrame = win.frame
         var didDrag = false
+        NSEvent.isMouseCoalescingEnabled = true
 
         win.trackEvents(matching: [.leftMouseDragged, .leftMouseUp], timeout: NSEvent.foreverDuration, mode: .eventTracking) { trackedEvent, stop in
             guard let trackedEvent else {
@@ -135,7 +189,7 @@ private final class ViewportMatteView: NSView {
                 let dx = currentMouse.x - startMouse.x
                 let dy = currentMouse.y - startMouse.y
                 if !didDrag {
-                    if hypot(dx, dy) < 1.5 {
+                    if hypot(dx, dy) < 1.0 {
                         return
                     }
                     didDrag = true
@@ -213,65 +267,135 @@ private final class ResizeBorderOverlayView: NSView {
     /// Total resize hit thickness from the panel's outer bounds (`5pt` exterior halo + `3pt` on the visible border).
     private var hitBandThickness: CGFloat { outerHalo + 3 }
     private var cornerSpan: CGFloat { outerHalo + 14 }
-    private var trackingAreaRef: NSTrackingArea?
+    private var edgeTrackingAreas: [NSTrackingArea] = []
+    private var didSetResizeCursor: Bool = false
+    private var lastLaidOutSize: CGSize = .zero
+    private var lastLaidOutHalo: CGFloat = -1
+
+    // Pure GPU solid-color sublayers (0 bytes of CABackingStore, 0 pixels over center viewport!)
+    private let bottomHaloLayer = CALayer()
+    private let topHaloLayer = CALayer()
+    private let leftHaloLayer = CALayer()
+    private let rightHaloLayer = CALayer()
+    private let bottomBorderLayer = CALayer()
+    private let topBorderLayer = CALayer()
+    private let leftBorderLayer = CALayer()
+    private let rightBorderLayer = CALayer()
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
+        if let rootLayer = layer {
+            let haloCG = NSColor(white: 0.0, alpha: 0.005).cgColor
+            for halo in [bottomHaloLayer, topHaloLayer, leftHaloLayer, rightHaloLayer] {
+                halo.backgroundColor = haloCG
+                rootLayer.addSublayer(halo)
+            }
+            for border in [bottomBorderLayer, topBorderLayer, leftBorderLayer, rightBorderLayer] {
+                rootLayer.addSublayer(border)
+            }
+        }
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
 
+    override var wantsUpdateLayer: Bool {
+        true
+    }
+
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
         true
     }
 
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        needsDisplay = true
+    override var mouseDownCanMoveWindow: Bool {
+        false
     }
 
-    override func draw(_ dirtyRect: NSRect) {
-        // Paint alpha = 1/255 ONLY in the outer `outerHalo` ring outside the visible chrome so macOS WindowServer
-        // delivers hover/drag events 5pt outside the visible border while keeping the center viewport 100% 0-alpha!
-        let haloColor = NSColor(white: 0.0, alpha: 0.005)
-        haloColor.setFill()
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        refreshLayerColors()
+    }
 
+    override func updateLayer() {
+        refreshLayerColors()
+    }
+
+    func refreshLayerColors() {
+        let palette = store?.theme ?? ThemePalette.forAppearance(effectiveAppearance)
+        let borderCG = palette.nsOuterPerimeterBorder.cgColor
+        let haloCG = NSColor(white: 0.0, alpha: 0.005).cgColor
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for halo in [bottomHaloLayer, topHaloLayer, leftHaloLayer, rightHaloLayer] {
+            halo.backgroundColor = haloCG
+        }
+        for border in [bottomBorderLayer, topBorderLayer, leftBorderLayer, rightBorderLayer] {
+            border.backgroundColor = borderCG
+        }
+        CATransaction.commit()
+    }
+
+    override func layout() {
+        super.layout()
         let w = bounds.width
         let h = bounds.height
         let o = outerHalo
-        guard w > 2 * o, h > 2 * o else { return }
+        guard bounds.size != lastLaidOutSize || o != lastLaidOutHalo else { return }
+        lastLaidOutSize = bounds.size
+        lastLaidOutHalo = o
 
-        // Bottom, Top, Left, Right exterior halo strips
-        CGRect(x: 0, y: 0, width: w, height: o).fill()
-        CGRect(x: 0, y: h - o, width: w, height: o).fill()
-        CGRect(x: 0, y: o, width: o, height: h - 2 * o).fill()
-        CGRect(x: w - o, y: o, width: o, height: h - 2 * o).fill()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if w > 2 * o && h > 2 * o {
+            let vw = w - 2 * o
+            let vh = h - 2 * o
 
-        // Crisp 1px outer frame line around the visible chrome perimeter (`insetBy(o, o)`)
-        let palette = store?.theme ?? ThemePalette.forAppearance(effectiveAppearance)
-        let visibleFrame = bounds.insetBy(dx: o + 0.5, dy: o + 0.5)
-        let borderPath = NSBezierPath(rect: visibleFrame)
-        borderPath.lineWidth = 1.0
-        palette.nsOuterPerimeterBorder.setStroke()
-        borderPath.stroke()
+            // Exterior 5pt alpha=0.005 hit-test halo strips (non-overlapping, center stays 100% 0-alpha)
+            bottomHaloLayer.frame = CGRect(x: 0, y: 0, width: w, height: o)
+            topHaloLayer.frame = CGRect(x: 0, y: h - o, width: w, height: o)
+            leftHaloLayer.frame = CGRect(x: 0, y: o, width: o, height: vh)
+            rightHaloLayer.frame = CGRect(x: w - o, y: o, width: o, height: vh)
+
+            // Crisp 1pt outer perimeter border around visible chrome (non-overlapping corners prevent double alpha blending)
+            bottomBorderLayer.frame = CGRect(x: o, y: o, width: vw, height: 1)
+            topBorderLayer.frame = CGRect(x: o, y: h - o - 1, width: vw, height: 1)
+            leftBorderLayer.frame = CGRect(x: o, y: o + 1, width: 1, height: max(0, vh - 2))
+            rightBorderLayer.frame = CGRect(x: w - o - 1, y: o + 1, width: 1, height: max(0, vh - 2))
+        }
+        CATransaction.commit()
     }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        if let existing = trackingAreaRef {
+        for existing in edgeTrackingAreas {
             removeTrackingArea(existing)
         }
-        let area = NSTrackingArea(
-            rect: bounds,
-            options: [.mouseMoved, .mouseEnteredAndExited, .cursorUpdate, .activeAlways, .inVisibleRect],
-            owner: self,
-            userInfo: nil
-        )
-        addTrackingArea(area)
-        trackingAreaRef = area
+        edgeTrackingAreas.removeAll(keepingCapacity: true)
+
+        let w = bounds.width
+        let h = bounds.height
+        guard w > 0, h > 0 else { return }
+
+        // Only attach thin non-overlapping edge tracking bands so mouse movement inside the window triggers zero callbacks.
+        let band = min(max(hitBandThickness, cornerSpan) + 2, min(w, h) * 0.5)
+        let middleH = max(0, h - 2 * band)
+        var rects: [CGRect] = [
+            CGRect(x: 0, y: 0, width: w, height: band),
+            CGRect(x: 0, y: h - band, width: w, height: band)
+        ]
+        if middleH > 0 {
+            rects.append(CGRect(x: 0, y: band, width: band, height: middleH))
+            rects.append(CGRect(x: w - band, y: band, width: band, height: middleH))
+        }
+
+        let opts: NSTrackingArea.Options = [.mouseMoved, .mouseEnteredAndExited, .cursorUpdate, .activeAlways]
+        for rect in rects {
+            let area = NSTrackingArea(rect: rect, options: opts, owner: self, userInfo: nil)
+            addTrackingArea(area)
+            edgeTrackingAreas.append(area)
+        }
     }
 
     private func detectEdges(at localPoint: NSPoint) -> EdgeMask {
@@ -328,10 +452,12 @@ private final class ResizeBorderOverlayView: NSView {
     private func updateCursor(for event: NSEvent) {
         let local = convert(event.locationInWindow, from: nil)
         let edges = detectEdges(at: local)
-        if edges.isEmpty {
-            NSCursor.arrow.set()
-        } else {
+        if !edges.isEmpty {
             cursor(for: edges).set()
+            didSetResizeCursor = true
+        } else if didSetResizeCursor {
+            NSCursor.arrow.set()
+            didSetResizeCursor = false
         }
     }
 
@@ -348,7 +474,11 @@ private final class ResizeBorderOverlayView: NSView {
     }
 
     override func mouseExited(with event: NSEvent) {
-        NSCursor.arrow.set()
+        let local = convert(event.locationInWindow, from: nil)
+        if detectEdges(at: local).isEmpty && didSetResizeCursor {
+            NSCursor.arrow.set()
+            didSetResizeCursor = false
+        }
     }
 
     private func cursor(for edges: EdgeMask) -> NSCursor {
@@ -387,8 +517,10 @@ private final class ResizeBorderOverlayView: NSView {
 
         let activeCursor = cursor(for: edges)
         activeCursor.set()
+        didSetResizeCursor = true
         let startMouse = NSEvent.mouseLocation
         let startFrame = win.frame
+        NSEvent.isMouseCoalescingEnabled = true
         store.beginInteractiveContainerTransform()
 
         win.trackEvents(matching: [.leftMouseDragged, .leftMouseUp], timeout: NSEvent.foreverDuration, mode: .eventTracking) { [weak self] tracked, stop in
@@ -431,8 +563,10 @@ private final class ResizeBorderOverlayView: NSView {
                 let endEdges = self.detectEdges(at: endLocal)
                 if endEdges.isEmpty {
                     NSCursor.arrow.set()
+                    self.didSetResizeCursor = false
                 } else {
                     self.cursor(for: endEdges).set()
+                    self.didSetResizeCursor = true
                 }
                 stop.pointee = true
 
@@ -457,6 +591,10 @@ private final class RootPassthroughView: NSView {
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    override var mouseDownCanMoveWindow: Bool {
+        false
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
@@ -495,8 +633,17 @@ final class ContainerWindowController: NSWindowController, NSWindowDelegate, Con
     private let rightMatteView = ViewportMatteView(innerEdge: .left)
     private let resizeOverlayView = ResizeBorderOverlayView(frame: .zero)
 
-    /// Exact Quartz rectangle of the hosted window inside the viewport when aspect-ratio locking leaves matte margins.
-    private var activeCutoutQuartzRect: CGRect?
+    private struct ChromeLayoutSnapshot: Equatable {
+        let boundsSize: CGSize
+        let sidebarWidth: CGFloat
+        let useCutout: Bool
+        let cutoutRect: CGRect
+    }
+
+    /// Translation-invariant local rectangle (in `rootView` coordinates) of the hosted window inside the viewport
+    /// when aspect-ratio locking leaves matte margins. Staying in view-local space avoids re-laying out subviews on window moves.
+    private var activeCutoutLocalRect: CGRect?
+    private var lastChromeLayout: ChromeLayoutSnapshot?
     private var savedPreZoomFrame: CGRect?
     private var isContainerHiddenMinimized: Bool = false
     private var promptPanel: ContainerNSPanel?
@@ -525,7 +672,7 @@ final class ContainerWindowController: NSWindowController, NSWindowDelegate, Con
         panel.hidesOnDeactivate = false
         panel.isFloatingPanel = false
         panel.becomesKeyOnlyIfNeeded = false
-        panel.isMovable = false
+        panel.isMovable = true
         panel.isMovableByWindowBackground = false
         panel.acceptsMouseMovedEvents = true
         panel.isReleasedWhenClosed = false
@@ -593,36 +740,55 @@ final class ContainerWindowController: NSWindowController, NSWindowDelegate, Con
         return CGRect(x: o + sbW, y: o + borderThickness, width: width, height: height)
     }
 
+    private func computeLocalCutoutRect(forCutoutQuartzRect cutoutQuartzRect: CGRect?, containerAppKitFrame: CGRect) -> CGRect? {
+        guard let quartz = cutoutQuartzRect else { return nil }
+        let appKitRect = ScreenCoordinateConverter.quartzToAppKit(quartz)
+        return CGRect(
+            x: round(appKitRect.origin.x - containerAppKitFrame.origin.x),
+            y: round(appKitRect.origin.y - containerAppKitFrame.origin.y),
+            width: round(appKitRect.width),
+            height: round(appKitRect.height)
+        )
+    }
+
+    private static func optionalRectsApproximatelyEqual(_ lhs: CGRect?, _ rhs: CGRect?, tolerance: CGFloat = 0.5) -> Bool {
+        switch (lhs, rhs) {
+        case (nil, nil):
+            return true
+        case let (.some(a), .some(b)):
+            return abs(a.origin.x - b.origin.x) <= tolerance &&
+                   abs(a.origin.y - b.origin.y) <= tolerance &&
+                   abs(a.width - b.width) <= tolerance &&
+                   abs(a.height - b.height) <= tolerance
+        default:
+            return false
+        }
+    }
+
     private func resolvedCutoutRectInView(within vp: CGRect) -> CGRect {
         guard store.shouldUseTransparentViewportCutout,
               let win = window else {
             return vp
         }
 
-        let targetQuartz: CGRect?
-        if let explicit = activeCutoutQuartzRect {
-            targetQuartz = explicit
+        let localCandidate: CGRect?
+        if let explicitLocal = activeCutoutLocalRect {
+            localCandidate = explicitLocal
         } else if let active = store.activeWindow, active.isAspectRatioLocked {
             let vpQuartz = viewportQuartzRect(forContainerAppKitFrame: win.frame)
-            targetQuartz = ScreenCoordinateConverter.aspectFitRect(
+            let fittedQuartz = ScreenCoordinateConverter.aspectFitRect(
                 in: vpQuartz,
                 aspectRatio: active.preferredAspectRatio
             )
+            localCandidate = computeLocalCutoutRect(forCutoutQuartzRect: fittedQuartz, containerAppKitFrame: win.frame)
         } else {
-            targetQuartz = nil
+            localCandidate = nil
         }
 
-        guard let quartz = targetQuartz else {
+        guard let localRect = localCandidate else {
             return vp
         }
 
-        let appKitRect = ScreenCoordinateConverter.quartzToAppKit(quartz)
-        let localRect = CGRect(
-            x: round(appKitRect.origin.x - win.frame.origin.x),
-            y: round(appKitRect.origin.y - win.frame.origin.y),
-            width: round(appKitRect.width),
-            height: round(appKitRect.height)
-        )
         let intersected = localRect.intersection(vp)
         if intersected.isNull || intersected.width < 10 || intersected.height < 10 {
             return vp
@@ -630,7 +796,7 @@ final class ContainerWindowController: NSWindowController, NSWindowDelegate, Con
         return intersected
     }
 
-    private func layoutChromeSubviews() {
+    private func layoutChromeSubviews(force: Bool = false) {
         let b = rootView.bounds
         let o = outerResizeHalo
         let visibleW = max(0, b.width - 2 * o)
@@ -639,6 +805,17 @@ final class ContainerWindowController: NSWindowController, NSWindowDelegate, Con
         let vp = computeViewportRectInView(for: b)
         let useCutout = store.shouldUseTransparentViewportCutout
         let cutout = resolvedCutoutRectInView(within: vp)
+
+        let snapshot = ChromeLayoutSnapshot(
+            boundsSize: b.size,
+            sidebarWidth: sbW,
+            useCutout: useCutout,
+            cutoutRect: cutout
+        )
+        if !force && lastChromeLayout == snapshot {
+            return
+        }
+        lastChromeLayout = snapshot
 
         sidebarHostingView.frame = CGRect(x: o, y: o, width: sbW, height: visibleH)
         tabBarHostingView.frame = CGRect(
@@ -675,14 +852,8 @@ final class ContainerWindowController: NSWindowController, NSWindowDelegate, Con
         leftMatteView.isHidden = !useCutout || leftMatteW < 0.5
         rightMatteView.isHidden = !useCutout || rightMatteW < 0.5
 
-        topMatteView.needsDisplay = true
-        bottomMatteView.needsDisplay = true
-        leftMatteView.needsDisplay = true
-        rightMatteView.needsDisplay = true
-
         viewportOverlayHostingView.frame = vp
         resizeOverlayView.frame = b
-        resizeOverlayView.needsDisplay = true
         rootView.viewportRectInView = useCutout ? cutout : vp
     }
 
@@ -707,7 +878,7 @@ final class ContainerWindowController: NSWindowController, NSWindowDelegate, Con
     }
 
     func clampContainerAppKitFrameToScreenTop(_ proposedFrame: CGRect) -> CGRect {
-        let screens = NSScreen.screens
+        let screens = ScreenCoordinateConverter.appKitScreenFramesAndVisibleFrames()
         guard !screens.isEmpty else { return proposedFrame }
         let midX = proposedFrame.midX
         let overlappingScreens = screens.filter { midX >= $0.frame.minX && midX <= $0.frame.maxX }
@@ -741,14 +912,20 @@ final class ContainerWindowController: NSWindowController, NSWindowDelegate, Con
     }
 
     func setViewportCutout(quartzRect: CGRect?) {
-        activeCutoutQuartzRect = quartzRect
+        let newLocalCutout: CGRect?
+        if let win = window {
+            newLocalCutout = computeLocalCutoutRect(forCutoutQuartzRect: quartzRect, containerAppKitFrame: win.frame)
+        } else {
+            newLocalCutout = nil
+        }
+        guard !Self.optionalRectsApproximatelyEqual(activeCutoutLocalRect, newLocalCutout, tolerance: 0.5) else {
+            return
+        }
+        activeCutoutLocalRect = newLocalCutout
         layoutChromeSubviews()
     }
 
     func wrapContainerAroundViewport(quartzRect: CGRect, cutoutQuartzRect: CGRect?) {
-        let cutoutChanged = (activeCutoutQuartzRect != cutoutQuartzRect)
-        activeCutoutQuartzRect = cutoutQuartzRect
-
         let o = outerResizeHalo
         let sbW = currentSidebarWidth
         let containerQuartz = CGRect(
@@ -758,8 +935,15 @@ final class ContainerWindowController: NSWindowController, NSWindowDelegate, Con
             height: quartzRect.height + topBarHeight + borderThickness + 2 * o
         )
         let containerAppKit = ScreenCoordinateConverter.quartzToAppKit(containerQuartz)
-        let didSetFrame = setDirectContainerFrameInternal(containerAppKit)
-        if !didSetFrame && cutoutChanged {
+        let newLocalCutout = computeLocalCutoutRect(
+            forCutoutQuartzRect: cutoutQuartzRect,
+            containerAppKitFrame: containerAppKit
+        )
+        let cutoutChanged = !Self.optionalRectsApproximatelyEqual(activeCutoutLocalRect, newLocalCutout, tolerance: 0.5)
+        activeCutoutLocalRect = newLocalCutout
+
+        _ = setDirectContainerFrameInternal(containerAppKit)
+        if cutoutChanged {
             layoutChromeSubviews()
         }
     }
@@ -771,16 +955,24 @@ final class ContainerWindowController: NSWindowController, NSWindowDelegate, Con
     @discardableResult
     private func setDirectContainerFrameInternal(_ appKitFrame: CGRect) -> Bool {
         guard let win = window else { return false }
-        if abs(win.frame.origin.x - appKitFrame.origin.x) > 0.5 ||
-           abs(win.frame.origin.y - appKitFrame.origin.y) > 0.5 ||
-           abs(win.frame.width - appKitFrame.width) > 0.5 ||
-           abs(win.frame.height - appKitFrame.height) > 0.5 {
-            win.setFrame(appKitFrame, display: true)
-            layoutChromeSubviews()
-            positionPromptPanelIfNeeded()
+        let current = win.frame
+        let originChanged = abs(current.origin.x - appKitFrame.origin.x) > 0.25 ||
+                            abs(current.origin.y - appKitFrame.origin.y) > 0.25
+        let sizeChanged = abs(current.width - appKitFrame.width) > 0.5 ||
+                          abs(current.height - appKitFrame.height) > 0.5
+        guard originChanged || sizeChanged else { return false }
+
+        if !sizeChanged {
+            // Pure origin translation: bounds.size & local chrome layout are unchanged,
+            // and any attached child promptPanel moves automatically in WindowServer.
+            win.setFrameOrigin(appKitFrame.origin)
             return true
         }
-        return false
+
+        win.setFrame(appKitFrame, display: true)
+        layoutChromeSubviews()
+        positionPromptPanelIfNeeded()
+        return true
     }
 
     func updateAppearance() {
@@ -790,19 +982,19 @@ final class ContainerWindowController: NSWindowController, NSWindowDelegate, Con
         sidebarHostingView.appearance = targetAppearance
         tabBarHostingView.appearance = targetAppearance
         viewportOverlayHostingView.appearance = targetAppearance
-        bottomRailView.needsDisplay = true
-        rightRailView.needsDisplay = true
-        topMatteView.needsDisplay = true
-        bottomMatteView.needsDisplay = true
-        leftMatteView.needsDisplay = true
-        rightMatteView.needsDisplay = true
-        resizeOverlayView.needsDisplay = true
+        bottomRailView.refreshLayerColors()
+        rightRailView.refreshLayerColors()
+        topMatteView.refreshLayerColors()
+        bottomMatteView.refreshLayerColors()
+        leftMatteView.refreshLayerColors()
+        rightMatteView.refreshLayerColors()
+        resizeOverlayView.refreshLayerColors()
     }
 
     func updateViewportPresentation() {
         let useCutout = store.shouldUseTransparentViewportCutout
         if !useCutout {
-            activeCutoutQuartzRect = nil
+            activeCutoutLocalRect = nil
         }
         rootView.isViewportCutoutActive = useCutout
         viewportOverlayHostingView.isHidden = useCutout

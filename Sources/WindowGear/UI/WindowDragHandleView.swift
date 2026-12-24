@@ -19,6 +19,7 @@ struct WindowDragHandleView: NSViewRepresentable {
 
     final class DragSurfaceNSView: NSView {
         weak var store: WorkspaceStore?
+        private var pendingNativeWindowDrag = false
 
         override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
             true
@@ -29,16 +30,45 @@ struct WindowDragHandleView: NSViewRepresentable {
         }
 
         override func mouseDown(with event: NSEvent) {
+            pendingNativeWindowDrag = false
             guard let win = window, let store else { return }
 
-            if event.clickCount == 2 {
+            if event.clickCount >= 2 {
                 store.triggerZoomButton()
                 return
             }
 
+            // When no external window is currently displayed in the transparent viewport cutout,
+            // defer to `mouseDragged` and hand off directly to macOS WindowServer (`win.performDrag`)
+            // so dragging is 100% native 120Hz compositor-driven while preserving reliable double-click zoom.
+            if !store.shouldUseTransparentViewportCutout {
+                pendingNativeWindowDrag = true
+                return
+            }
+
+            runHostedWindowLockstepDrag(in: win, store: store)
+        }
+
+        override func mouseDragged(with event: NSEvent) {
+            guard pendingNativeWindowDrag, let win = window else { return }
+            pendingNativeWindowDrag = false
+
+            if let store, store.shouldUseTransparentViewportCutout {
+                runHostedWindowLockstepDrag(in: win, store: store)
+            } else {
+                win.performDrag(with: event)
+            }
+        }
+
+        override func mouseUp(with event: NSEvent) {
+            pendingNativeWindowDrag = false
+        }
+
+        private func runHostedWindowLockstepDrag(in win: NSWindow, store: WorkspaceStore) {
             let startMouse = NSEvent.mouseLocation
             let startFrame = win.frame
             var didDrag = false
+            NSEvent.isMouseCoalescingEnabled = true
 
             win.trackEvents(matching: [.leftMouseDragged, .leftMouseUp], timeout: NSEvent.foreverDuration, mode: .eventTracking) { trackedEvent, stop in
                 guard let trackedEvent else {
@@ -52,7 +82,7 @@ struct WindowDragHandleView: NSViewRepresentable {
                     let dx = currentMouse.x - startMouse.x
                     let dy = currentMouse.y - startMouse.y
                     if !didDrag {
-                        if hypot(dx, dy) < 1.5 {
+                        if hypot(dx, dy) < 1.0 {
                             return
                         }
                         didDrag = true

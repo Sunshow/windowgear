@@ -377,12 +377,14 @@ enum AccessibilityBridge {
         }
     }
 
-    /// Sets window frame using Size -> Position -> Size when resizing is needed, returning actual post-clamp frame.
+    /// Sets window frame using minimal AX IPC round-trips during interactive gestures and Size -> Position -> Size
+    /// for cross-display programmatic placement, returning actual post-clamp frame.
     @discardableResult
     static func setFrame(
         _ element: AXUIElement,
         frame: CGRect,
         skipSizeIfMatching knownSize: CGSize? = nil,
+        skipPositionIfMatching knownOrigin: CGPoint? = nil,
         interactive: Bool = false
     ) -> CGRect {
         configureTimeout(element, seconds: interactive ? interactiveDragTimeoutSeconds : defaultTimeoutSeconds)
@@ -405,10 +407,28 @@ enum AccessibilityBridge {
                 return CGRect(origin: actualOrigin, size: knownSize ?? frame.size)
             }
             return frame
+        } else if interactive {
+            let originAlreadyMatches: Bool
+            if let ko = knownOrigin {
+                originAlreadyMatches = abs(ko.x - frame.origin.x) <= 1.0 && abs(ko.y - frame.origin.y) <= 1.0
+            } else {
+                originAlreadyMatches = false
+            }
+
+            if originAlreadyMatches {
+                // Right / bottom / bottom-right interactive resize: top-left Quartz origin is unchanged (2 AX IPCs instead of 5).
+                setSize(element, size: frame.size, interactive: true)
+                let actualSize = copySize(element) ?? frame.size
+                return CGRect(origin: knownOrigin ?? frame.origin, size: actualSize)
+            } else {
+                setPosition(element, origin: frame.origin, interactive: true)
+                setSize(element, size: frame.size, interactive: true)
+                return copyFrame(element) ?? frame
+            }
         } else {
-            setSize(element, size: frame.size, interactive: interactive)
-            setPosition(element, origin: frame.origin, interactive: interactive)
-            setSize(element, size: frame.size, interactive: interactive)
+            setSize(element, size: frame.size, interactive: false)
+            setPosition(element, origin: frame.origin, interactive: false)
+            setSize(element, size: frame.size, interactive: false)
             return copyFrame(element) ?? frame
         }
     }
@@ -510,26 +530,72 @@ private extension DispatchQueue {
     }
 }
 
-/// Latest-wins background frame syncer that moves/resizes the hosted window FIRST and reports back its actual
-/// post-clamp Quartz frame so ContainerWindowController moves in 1:1 lockstep with zero seam tearing.
+/// Latest-wins background frame syncer that streams position/size mutations on a dedicated `.userInteractive` queue,
+/// skipping redundant readback IPCs during normal interior moves while guaranteeing post-clamp alignment.
 final class WindowFrameSyncCoalescer: @unchecked Sendable {
     struct SyncJob: @unchecked Sendable {
         let element: AXUIElement
         let windowID: CGWindowID
         let targetRect: CGRect
         let cachedSize: CGSize?
+        let cachedOrigin: CGPoint?
         let positionOnly: Bool
+        let verifyActualPosition: Bool
         let onAppliedActualFrame: (@MainActor @Sendable (CGWindowID, CGRect) -> Void)?
+
+        init(
+            element: AXUIElement,
+            windowID: CGWindowID,
+            targetRect: CGRect,
+            cachedSize: CGSize?,
+            cachedOrigin: CGPoint? = nil,
+            positionOnly: Bool,
+            verifyActualPosition: Bool = true,
+            onAppliedActualFrame: (@MainActor @Sendable (CGWindowID, CGRect) -> Void)?
+        ) {
+            self.element = element
+            self.windowID = windowID
+            self.targetRect = targetRect
+            self.cachedSize = cachedSize
+            self.cachedOrigin = cachedOrigin
+            self.positionOnly = positionOnly
+            self.verifyActualPosition = verifyActualPosition
+            self.onAppliedActualFrame = onAppliedActualFrame
+        }
+    }
+
+    struct ReconcileJob: @unchecked Sendable {
+        let element: AXUIElement
+        let windowID: CGWindowID
+        let fallbackSize: CGSize
+        let onActualFrame: @MainActor @Sendable (CGWindowID, CGRect) -> Void
     }
 
     private let lock = NSLock()
     private var pendingJob: SyncJob?
+    private var pendingReconcile: ReconcileJob?
     private var isRunning = false
     private let queue = DispatchQueue(label: "com.sunshow.windowgear.ax-frame-sync", qos: .userInteractive)
 
     func schedule(_ job: SyncJob) {
         lock.lock()
         pendingJob = job
+        pendingReconcile = nil
+        let shouldStart = !isRunning
+        if shouldStart {
+            isRunning = true
+        }
+        lock.unlock()
+
+        guard shouldStart else { return }
+        queue.async { [weak self] in
+            self?.drainLoop()
+        }
+    }
+
+    func scheduleReconcile(_ reconcile: ReconcileJob) {
+        lock.lock()
+        pendingReconcile = reconcile
         let shouldStart = !isRunning
         if shouldStart {
             isRunning = true
@@ -545,34 +611,61 @@ final class WindowFrameSyncCoalescer: @unchecked Sendable {
     private func drainLoop() {
         while true {
             lock.lock()
-            guard let job = pendingJob else {
-                isRunning = false
+            if let job = pendingJob {
+                pendingJob = nil
                 lock.unlock()
+                executeSyncJob(job)
+                continue
+            }
+            if let reconcile = pendingReconcile {
+                pendingReconcile = nil
+                lock.unlock()
+                executeReconcileJob(reconcile)
+                continue
+            }
+            isRunning = false
+            lock.unlock()
+            return
+        }
+    }
+
+    private func executeSyncJob(_ job: SyncJob) {
+        if job.positionOnly {
+            AccessibilityBridge.setPosition(job.element, origin: job.targetRect.origin, interactive: true)
+            guard job.verifyActualPosition, let callback = job.onAppliedActualFrame else {
                 return
             }
-            pendingJob = nil
-            lock.unlock()
-
-            let actualRect: CGRect
-            if job.positionOnly {
-                AccessibilityBridge.setPosition(job.element, origin: job.targetRect.origin, interactive: true)
-                let actualOrigin = AccessibilityBridge.copyPosition(job.element) ?? job.targetRect.origin
-                actualRect = CGRect(origin: actualOrigin, size: job.cachedSize ?? job.targetRect.size)
-            } else {
-                actualRect = AccessibilityBridge.setFrame(
-                    job.element,
-                    frame: job.targetRect,
-                    skipSizeIfMatching: job.cachedSize,
-                    interactive: true
-                )
+            let actualOrigin = AccessibilityBridge.copyPosition(job.element) ?? job.targetRect.origin
+            let actualRect = CGRect(origin: actualOrigin, size: job.cachedSize ?? job.targetRect.size)
+            let wid = job.windowID
+            DispatchQueue.main.async {
+                callback(wid, actualRect)
             }
-
+        } else {
+            let actualRect = AccessibilityBridge.setFrame(
+                job.element,
+                frame: job.targetRect,
+                skipSizeIfMatching: job.cachedSize,
+                skipPositionIfMatching: job.cachedOrigin,
+                interactive: true
+            )
             if let callback = job.onAppliedActualFrame {
                 let wid = job.windowID
                 DispatchQueue.main.async {
                     callback(wid, actualRect)
                 }
             }
+        }
+    }
+
+    private func executeReconcileJob(_ reconcile: ReconcileJob) {
+        AccessibilityBridge.configureTimeout(reconcile.element, seconds: 0.08)
+        guard let actualOrigin = AccessibilityBridge.copyPosition(reconcile.element) else { return }
+        let actualRect = CGRect(origin: actualOrigin, size: reconcile.fallbackSize)
+        let wid = reconcile.windowID
+        let callback = reconcile.onActualFrame
+        DispatchQueue.main.async {
+            callback(wid, actualRect)
         }
     }
 }
