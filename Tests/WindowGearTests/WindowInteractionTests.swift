@@ -494,11 +494,18 @@ private struct Fixture {
         driver = RecordingDriver(blockFirstWrite: blockFirstWrite, coveredUntilActivated: coveredUntilActivated,
                                  stuckAtParking: stuckAtParking)
         let initial = panel.viewport
-        let windows = (1..<(windowCount + 1)).map { id in
-            ManagedWindow(id: CGWindowID(id), pid: 10, defaultAppGroupID: "test", appGroupID: "test",
-                          bundleIdentifier: nil, appName: "Test", title: "Window \(id)", originalFrame: initial,
-                          isRemoteStreamWindow: id == 2, isAspectRatioLocked: id == 2, preferredAspectRatio: 16.0 / 9,
-                          axElement: AXUIElementCreateSystemWide(), capturedAt: Date())
+        var windows: [ManagedWindow] = []
+        let aspectRatio: CGFloat = 16.0 / 9.0
+        for index in 0..<windowCount {
+            let id = CGWindowID(index + 1)
+            let isStream = id == 2
+            let window = ManagedWindow(
+                id: id, pid: 10, defaultAppGroupID: "test", appGroupID: "test",
+                bundleIdentifier: nil, appName: "Test", title: "Window \(id)", originalFrame: initial,
+                isRemoteStreamWindow: isStream, isAspectRatioLocked: isStream, preferredAspectRatio: aspectRatio,
+                axElement: AXUIElementCreateSystemWide(), capturedAt: Date()
+            )
+            windows.append(window)
         }
         let group = AppGroup(id: "test", pid: 10, bundleIdentifier: nil, appName: "Test", icon: NSImage(),
                              isRemoteStreamApp: false, windows: windows)
